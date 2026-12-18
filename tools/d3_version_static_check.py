@@ -138,14 +138,31 @@ def check_sources(workspace: Path) -> list[str]:
     _check("d3_mods_season() > 0" in patch_276_py and "L_7000492ef0:;" in patch_276_py and
            "L_7000492f04:;" in patch_276_py,
            "2.7.6 SeasonDrop patch must use the validated source/target labels")
+    season_init_evidence = json.loads(_read(workspace / "ida_verified_season_init_276.json"))
+    _check(season_init_evidence.get("source_build_id") == EXPECTED_IDS["d3_2_7_6"] and
+           season_init_evidence.get("analysis_base") == "0x7100000000" and
+           season_init_evidence.get("function", {}).get("module_offset", "").lower() == "0x5ff00" and
+           season_init_evidence.get("patch_site", {}).get("module_offset", "").lower() == "0x5ff0c" and
+           season_init_evidence.get("patch_site", {}).get("ida_va", "").lower() == "0x710005ff0c" and
+           season_init_evidence.get("patch_site", {}).get("instruction") == "AND W0, W8, #1" and
+           int(season_init_evidence["patch_site"]["generator_guest_address"], 16) ==
+           0x7000000000 + int(season_init_evidence["patch_site"]["module_offset"], 16) and
+           "[OK/exact]" in season_init_evidence.get("cross_checks", {}).get("d3_pc_test", {}).get("mapping", "") and
+           season_init_evidence.get("cross_checks", {}).get("d3hack", {}).get("module_offset", "").lower() == "0x5ff0c",
+           "IsSeasonsInitialized evidence must bind the 2.7.6 AND instruction and independent reference records")
+    _check('SEASON_INIT_ENTRY = "void f_700005ff00(Cpu *c) {"' in patch_276_py and
+           "SEASON_INIT_ANCHOR = SEASON_INIT_PREFIX + SEASON_INIT_ORIGINAL + SEASON_INIT_RETURN" in patch_276_py and
+           "SEASON_INIT_PATCHED_ANCHOR = (" in patch_276_py and
+           "verified 2.7.6 season-initialization sequence is missing or ambiguous" in patch_276_py and
+           "already-patched season-initialization layout is incomplete or ambiguous" in patch_276_py and
+           "season-initialization patch tag is duplicated" in patch_276_py and
+           "_season_init_applied != 1" in patch_276_py and
+           "coverage is {_season_init_applied}, expected exactly one" in patch_276_py,
+           "IsSeasonsInitialized generation coverage must fail closed for missing, duplicate and unexpected layouts")
     _check("SEASON_ENTRY_PATCHES = (" in patch_276_py and
            "void f_7000056b10(Cpu *c)" in patch_276_py and
            "void f_70001bf5f0(Cpu *c)" in patch_276_py and
-           "SEASON_INIT_LABEL = \"L_700005ff0c:;\"" in patch_276_py and
            "SEASON_INIT_TAG = \"/* d3_gen_patch_276.py: season initialized */\"" in patch_276_py and
-           "d3_mods_season() > 0) {{ c->x[0] = 1; }} else {{" in patch_276_py and
-           "offline-season initialization target was not found" in patch_276_py and
-           "_season_init_applied" in patch_276_py and
            "SEASON_CREATED_LABEL = \"L_70001bd140:;\"" in patch_276_py and
            "SEASON_CREATED_TAG = \"/* d3_gen_patch_276.py: season created */\"" in patch_276_py and
            "int season_ = d3_mods_season(); if (season_ > 0) {{ c->x[21] = (uint32_t)season_; }} else {{" in patch_276_py and

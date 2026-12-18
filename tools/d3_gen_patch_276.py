@@ -28,8 +28,25 @@ SEASON_ENTRY_PATCHES = (
         "/* d3_gen_patch_276.py: validate seasonal hero */",
     ),
 )
-SEASON_INIT_LABEL = "L_700005ff0c:;"
+# IDA 2.7.6 main+0x5FF0C is AND W0, W8, #1 (the return expression),
+# not a basic-block leader. Match the whole verified atomic-load/AND/RET body.
+SEASON_INIT_ENTRY = "void f_700005ff00(Cpu *c) {"
+SEASON_INIT_PREFIX = (
+    "    c->x[8] = (uint64_t)(0x700114a000ull);\n"
+    "    { uint64_t ea = c->x[8] + 0xc40ull; uint64_t v = LD64(ea); c->x[8] = (uint64_t)(v); }\n"
+    "    c->x[8] = (uint64_t)(lda8(c->x[8]));\n"
+)
+SEASON_INIT_ORIGINAL = "    c->x[0] = (uint32_t)((uint32_t)c->x[8] & 0x1ull);\n"
+SEASON_INIT_RETURN = "    return;\n"
+SEASON_INIT_ANCHOR = SEASON_INIT_PREFIX + SEASON_INIT_ORIGINAL + SEASON_INIT_RETURN
 SEASON_INIT_TAG = "/* d3_gen_patch_276.py: season initialized */"
+SEASON_INIT_PATCHED_ANCHOR = (
+    SEASON_INIT_PREFIX
+    + "    if (d3_mods_season() > 0) { c->x[0] = 1; } else {\n"
+    + SEASON_INIT_ORIGINAL
+    + f"    }}  {SEASON_INIT_TAG}\n"
+    + SEASON_INIT_RETURN
+)
 SEASON_CREATED_LABEL = "L_70001bd140:;"
 SEASON_CREATED_TAG = "/* d3_gen_patch_276.py: season created */"
 SEASON_CONFIRM_ENTRY = "void f_7000351cb0(Cpu *c) {"
@@ -177,7 +194,7 @@ UI_PLAY_TAG = "/* d3_gen_patch_276.py: ui sound play */"
 UI_PLAY_INSERT = f"    d3_ui_play_seen((uint32_t)c->x[0], c->x[30]);  {UI_PLAY_TAG}\n"
 _applied = False
 _season_entries_applied = set()
-_season_init_applied = False
+_season_init_applied = 0
 _season_created_applied = False
 _season_confirm_applied = False
 _season_drop2_applied = False
@@ -274,32 +291,37 @@ def apply_text(fn: str, text: str) -> str:
         _season_entries_applied.add(hook_id)
 
     if SEASON_INIT_TAG in text:
-        _season_init_applied = True
-    elif SEASON_INIT_LABEL in text:
-        if text.count(SEASON_INIT_LABEL) != 1:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: seasonal initialization label is ambiguous")
-        position = text.find(SEASON_INIT_LABEL)
-        if _function_region(text, position) is None:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing seasonal initialization")
-        pattern = re.compile(re.escape(SEASON_INIT_LABEL) + r"\n(?P<indent>[ \t]+)(?P<statement>[^\n]+)\n")
-        match = pattern.search(text)
-        if match is None:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: seasonal initialization instruction is missing")
-        old = match.group(0)
-        new = (
-            f"{SEASON_INIT_LABEL}\n"
-            f"    if (d3_mods_season() > 0) {{ c->x[0] = 1; }} else {{\n"
-            f"{match.group('indent')}{match.group('statement')}\n"
-            f"    }}  {SEASON_INIT_TAG}\n"
-        )
-        text = text.replace(old, new, 1)
+        if text.count(SEASON_INIT_TAG) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season-initialization patch tag is duplicated")
+        position = text.find(SEASON_INIT_TAG)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season initialization")
+        start, end = region
+        body = text[start:end]
+        if body.count(SEASON_INIT_ENTRY) != 1 or body.count(SEASON_INIT_PATCHED_ANCHOR) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched season-initialization layout is incomplete or ambiguous")
+        _season_init_applied += 1
+    elif SEASON_INIT_ENTRY in text:
+        if text.count(SEASON_INIT_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: expected one IsSeasonsInitialized function entry")
+        position = text.find(SEASON_INIT_ENTRY)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season initialization")
+        start, end = region
+        body = text[start:end]
+        if body.count(SEASON_INIT_ANCHOR) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: verified 2.7.6 season-initialization sequence is missing or ambiguous")
+        patched_body = body.replace(SEASON_INIT_ANCHOR, SEASON_INIT_PATCHED_ANCHOR, 1)
+        text = text[:start] + patched_body + text[end:]
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
         if SEASON_DECL not in text:
             if include:
                 text = text[:include.end()] + SEASON_DECL + text[include.end():]
             else:
                 raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-init declaration after includes")
-        _season_init_applied = True
+        _season_init_applied += 1
 
     if SEASON_CREATED_TAG in text:
         _season_created_applied = True
@@ -695,8 +717,10 @@ def check_applied() -> None:
     if _season_entries_applied != {1, 2}:
         missing = sorted({1, 2} - _season_entries_applied)
         raise SystemExit(f"d3_gen_patch_276: offline-season entry hook(s) {missing} were not found in generated main C")
-    if not _season_init_applied:
-        raise SystemExit("d3_gen_patch_276: offline-season initialization target was not found in generated main C")
+    if _season_init_applied != 1:
+        raise SystemExit(
+            f"d3_gen_patch_276: offline-season initialization target coverage is {_season_init_applied}, expected exactly one"
+        )
     if not _season_created_applied:
         raise SystemExit("d3_gen_patch_276: SetGameParamsForHero season-created target was not found in generated main C")
     if not _season_confirm_applied:
