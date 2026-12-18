@@ -216,13 +216,31 @@ def check_sources(workspace: Path) -> list[str]:
            bool(re.search(r"void\s+d3_tick_mark\s*\(void\)\s*\{", clock_c)),
            "2.7.6 world-step hook must match the exact mapped entry and runtime API")
 
-    setup_id = re.search(r'D3_BUILD_ID\[\]\s*=\s*"([0-9A-Fa-f]+)"', setup_c)
-    _check(setup_id is not None and setup_id.group(1).upper() == EXPECTED_IDS["d3_2_7_7"],
-           "runtime/d3_setup.c must retain the 2.7.7 setup ID")
-    _check(bool(re.search(r"fseek\s*\(\s*f\s*,\s*0x40\s*,\s*SEEK_SET\s*\).*?fread\s*\(\s*id\s*,\s*1\s*,\s*20\s*,\s*f\s*\)", setup_c, re.S)),
-           "runtime/d3_setup.c must read the 20-byte ID at NSO offset 0x40")
-    _check("main_is_277(\"extracted/exefs/main\")" in setup_c and "main_is_276" not in setup_c,
-           "D3 setup must keep the existing 2.7.7-only path (not imply 2.7.6 setup support)")
+    for version, build_id in (("276", EXPECTED_IDS["d3_2_7_6"]), ("277", EXPECTED_IDS["d3_2_7_7"])):
+        setup_id = re.search(rf'D3_BUILD_ID_{version}\[\]\s*=\s*"([0-9A-Fa-f]+)"', setup_c)
+        _check(setup_id is not None and setup_id.group(1).upper() == build_id,
+               f"runtime/d3_setup.c must retain the exact 2.7.{version} setup Build ID")
+    _check("uint8_t hdr[0x60], id[20]" in setup_c and
+           bool(re.search(r'fread\s*\(\s*hdr\s*,\s*1\s*,\s*sizeof\s+hdr\s*,\s*f\s*\)\s*==\s*sizeof\s+hdr\s*&&\s*!memcmp\s*\(\s*hdr\s*,\s*"NSO0"\s*,\s*4\s*\)', setup_c)) and
+           "memcpy(id, hdr + 0x40, 20)" in setup_c,
+           "runtime/d3_setup.c must validate a complete NSO0 header and read its 20-byte ID at 0x40")
+    _check('if (!strcmp(hex, D3_BUILD_ID_276)) return D3_MAIN_276;' in setup_c and
+           'if (!strcmp(hex, D3_BUILD_ID_277)) return D3_MAIN_277;' in setup_c and
+           'return D3_MAIN_UNSUPPORTED;' in setup_c,
+           "D3 setup must select only the two exact known Build IDs and reject all others")
+    _check('D3MainVersion existing_version = main_version("extracted/exefs/main");' in setup_c and
+           'romfs_complete(existing_version)' in setup_c and
+           'romfs_complete(update_version)' in setup_c and
+           'rc == 0 && main_version("extracted/exefs/main") == wanted' in setup_c,
+           "D3 setup must verify extraction success and version-specific completion on both fresh and cached data")
+    _check('D3_ROMFS_BYTES_277' in setup_c and
+           'if (version == D3_MAIN_277) return bytes >= D3_ROMFS_BYTES_277;' in setup_c and
+           'if (version == D3_MAIN_276) return romfs_276_receipt_matches(bytes);' in setup_c and
+           'if (unpacked && update_version == D3_MAIN_276) unpacked = write_276_romfs_receipt();' in setup_c,
+           "2.7.7 exact minimum and 2.7.6 successful-extraction receipt must remain separate")
+    _check('D3MainVersion wanted = pass == 0 ? D3_MAIN_277 : D3_MAIN_276;' in setup_c,
+           "setup must prefer the still-supported 2.7.7 runtime if both updates are present")
+
 
     reject = re.search(r'if\s*\(\s*!strcmp\s*\(\s*v->key\s*,\s*"d3_2_7_6"\s*\)\s*\)\s*\{(?P<body>.*?)\n\s*\}', runtime_c, re.S)
     _check(reject is not None and "return false;" in reject.group("body"),
@@ -237,7 +255,7 @@ def check_sources(workspace: Path) -> list[str]:
     return [
         "source IDs: full 40-hex-digit values match expected 2.7.6/2.7.7 IDs",
         "NSO representation: runtime uses 20 ID bytes from the 32-byte field; Python reads the full field",
-        "version APIs match; 2.7.6 rejection precedes g_version/g_ga assignment; 2.7.7 setup/generator paths retained",
+        "version APIs match; 2.7.6 runtime rejection precedes address-table assignment; setup accepts exact 2.7.6/2.7.7 IDs with separate RomFS checks",
     ]
 
 

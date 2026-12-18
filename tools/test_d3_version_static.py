@@ -80,6 +80,37 @@ class WorkspaceChecks(unittest.TestCase):
                 check_main_nso(path, bid)
 
 
+class D3SetupSourceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = (ROOT / "runtime/d3_setup.c").read_text(encoding="utf-8")
+
+    def test_setup_matches_only_the_exact_276_and_277_build_ids(self):
+        self.assertIn('D3_BUILD_ID_276[] = "9b9e182991f3f5b5f21746646854fa803b6d39a5"', self.source)
+        self.assertIn('D3_BUILD_ID_277[] = "2607a74f5df7754cc0357b5df7e496931355d8ca"', self.source)
+        self.assertIn('if (!strcmp(hex, D3_BUILD_ID_276)) return D3_MAIN_276;', self.source)
+        self.assertIn('if (!strcmp(hex, D3_BUILD_ID_277)) return D3_MAIN_277;', self.source)
+        self.assertIn('return D3_MAIN_UNSUPPORTED;', self.source)
+        self.assertIn('uint8_t hdr[0x60], id[20];', self.source)
+        self.assertIn('!memcmp(hdr, "NSO0", 4)', self.source)
+        self.assertIn('memcpy(id, hdr + 0x40, 20)', self.source)
+        self.assertIn('rc == 0 && main_version("extracted/exefs/main") == wanted', self.source)
+
+    def test_276_romfs_receipt_binds_exact_build_and_observed_size(self):
+        self.assertIn('!strcmp(build_id, D3_BUILD_ID_276) && recorded == bytes', self.source)
+        self.assertIn('if (unpacked && update_version == D3_MAIN_276) unpacked = write_276_romfs_receipt();', self.source)
+        self.assertIn('romfs_complete(update_version)', self.source)
+        self.assertIn('non-empty extraction after hactool exits successfully', self.source)
+
+    def test_277_keeps_its_size_floor_and_276_does_not_reuse_it(self):
+        self.assertIn('if (version == D3_MAIN_277) return bytes >= D3_ROMFS_BYTES_277;', self.source)
+        self.assertIn('if (version == D3_MAIN_276) return romfs_276_receipt_matches(bytes);', self.source)
+        self.assertIn('D3_ROMFS_BYTES_277 + (4ull << 30)', self.source)
+
+    def test_setup_prefers_277_when_both_updates_are_available(self):
+        self.assertIn('D3MainVersion wanted = pass == 0 ? D3_MAIN_277 : D3_MAIN_276;', self.source)
+
+
 class D3MouseRoutingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
