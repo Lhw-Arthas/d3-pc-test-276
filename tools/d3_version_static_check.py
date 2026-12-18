@@ -159,15 +159,36 @@ def check_sources(workspace: Path) -> list[str]:
            "_season_init_applied != 1" in patch_276_py and
            "coverage is {_season_init_applied}, expected exactly one" in patch_276_py,
            "IsSeasonsInitialized generation coverage must fail closed for missing, duplicate and unexpected layouts")
+    season_layout_evidence = json.loads(_read(workspace / "ida_verified_season_layout_276.json"))
+    created_layout = season_layout_evidence.get("sites", {}).get("season_created", {})
+    common_gate_layout = season_layout_evidence.get("sites", {}).get("game_common_gate", {})
+    _check(season_layout_evidence.get("source_build_id") == EXPECTED_IDS["d3_2_7_6"] and
+           season_layout_evidence.get("analysis_base") == "0x7100000000" and
+           season_layout_evidence.get("generator_guest_base") == "0x7000000000" and
+           created_layout.get("patch_site", {}).get("module_offset", "").lower() == "0x1bd140" and
+           created_layout.get("patch_site", {}).get("ida_va", "").lower() == "0x71001bd140" and
+           created_layout.get("patch_site", {}).get("instruction") == "LDR W21, [X8,#0x90]" and
+           int(created_layout["patch_site"]["generator_guest_address"], 16) ==
+           0x7000000000 + int(created_layout["patch_site"]["module_offset"], 16) and
+           common_gate_layout.get("patch_site", {}).get("module_offset", "").lower() == "0x4cacb8" and
+           common_gate_layout.get("patch_site", {}).get("ida_va", "").lower() == "0x71004cacb8" and
+           common_gate_layout.get("patch_site", {}).get("instruction") == "TBZ W8, #0x12, loc_71004CACCC" and
+           "d3-pc-test" in common_gate_layout.get("cross_checks", {}).get("d3_pc_test", {}).get("source", "") and
+           "offsets_patch_only.inl:118" in common_gate_layout.get("cross_checks", {}).get("d3hack", {}).get("source", ""),
+           "season-created and GameCommonData anchors must retain 2.7.6 IDA and cross-reference evidence")
     _check("SEASON_ENTRY_PATCHES = (" in patch_276_py and
            "void f_7000056b10(Cpu *c)" in patch_276_py and
            "void f_70001bf5f0(Cpu *c)" in patch_276_py and
            "SEASON_INIT_TAG = \"/* d3_gen_patch_276.py: season initialized */\"" in patch_276_py and
-           "SEASON_CREATED_LABEL = \"L_70001bd140:;\"" in patch_276_py and
-           "SEASON_CREATED_TAG = \"/* d3_gen_patch_276.py: season created */\"" in patch_276_py and
-           "int season_ = d3_mods_season(); if (season_ > 0) {{ c->x[21] = (uint32_t)season_; }} else {{" in patch_276_py and
+           "SEASON_CREATED_ENTRY = \"void f_70001bd030(Cpu *c) {\"" in patch_276_py and
+           "SEASON_CREATED_ANCHOR = SEASON_CREATED_ORIGINAL + SEASON_CREATED_SUFFIX" in patch_276_py and
+           "SEASON_CREATED_PATCHED_ANCHOR = (" in patch_276_py and
+           "SEASON_CREATED_LABEL" not in patch_276_py and
+           "verified 2.7.6 season-created sequence is missing or ambiguous" in patch_276_py and
+           "already-patched season-created layout is incomplete or ambiguous" in patch_276_py and
            "SetGameParamsForHero season-created target was not found" in patch_276_py and
-           "_season_created_applied" in patch_276_py and
+           "_season_created_applied != 1" in patch_276_py and
+           "coverage is {_season_created_applied}, expected exactly one" in patch_276_py and
            "SEASON_CONFIRM_ENTRY = \"void f_7000351cb0(Cpu *c) {\"" in patch_276_py and
            "SEASON_CONFIRM_TAG = \"/* d3_gen_patch_276.py: season confirmation */\"" in patch_276_py and
            "d3_mods_season_confirm(c) && COND_NE(c)" in patch_276_py and
@@ -178,11 +199,17 @@ def check_sources(workspace: Path) -> list[str]:
            "d3_mods_season() > 0) { c->x[0] = 1; goto L_70008978f4; }" in patch_276_py and
            "SeasonDropUnlock2 target was not found" in patch_276_py and
            "_season_drop2_applied" in patch_276_py and
-           "GAME_COMMON_GATE_LABEL = \"L_70004cacb8:;\"" in patch_276_py and
+           "GAME_COMMON_GATE_ENTRY = \"void f_70004caba0(Cpu *c) {\"" in patch_276_py and
+           "GAME_COMMON_GATE_ANCHOR = GAME_COMMON_GATE_CALL + GAME_COMMON_GATE_LOAD + GAME_COMMON_GATE_CONDITION + GAME_COMMON_GATE_SUFFIX" in patch_276_py and
+           "GAME_COMMON_GATE_PATCHED_ANCHOR = (" in patch_276_py and
+           "GAME_COMMON_GATE_LABEL" not in patch_276_py and
+           "verified 2.7.6 GameCommonData seasonal-gate sequence is missing or ambiguous" in patch_276_py and
+           "already-patched GameCommonData seasonal gate layout is incomplete or ambiguous" in patch_276_py and
            "GAME_COMMON_GATE_TAG = \"/* d3_gen_patch_276.py: GameCommonData seasonal gate */\"" in patch_276_py and
            "if (d3_mods_season() <= 0)" in patch_276_py and
            "GameCommonData seasonal gate target was not found" in patch_276_py and
-           "_game_common_gate_applied" in patch_276_py and
+           "_game_common_gate_applied != 1" in patch_276_py and
+           "coverage is {_game_common_gate_applied}, expected exactly one" in patch_276_py and
            "SEASON_SERVICE_PATCHES = (" in patch_276_py and
            "void f_700072dfa0(Cpu *c) {" in patch_276_py and
            "void f_700072df90(Cpu *c) {" in patch_276_py and
@@ -192,7 +219,7 @@ def check_sources(workspace: Path) -> list[str]:
            "case 0x7000056b10ull" in mods_c and "case 0x70001bf5f0ull" in mods_c and
            bool(re.search(r"uint32_t\s+d3_mods_season_created\s*\(uint32_t\s+v\)", mods_c)) and
            bool(re.search(r"int\s+d3_mods_season_confirm\s*\(Cpu\s*\*c\)", mods_c)),
-           "offline-season entry hooks must match the mapped entries and existing HLE behavior")
+           "offline-season hooks must use verified entries, cross-checked anchors and complete fail-closed coverage")
     menu_c = _read(workspace / "runtime/hle/d3_menu.c")
     menu_button_evidence = json.loads(_read(workspace / "ida_verified_menu_button_276.json"))
     _check(menu_button_evidence.get("source_build_id") == EXPECTED_IDS["d3_2_7_6"] and

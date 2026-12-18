@@ -47,8 +47,24 @@ SEASON_INIT_PATCHED_ANCHOR = (
     + f"    }}  {SEASON_INIT_TAG}\n"
     + SEASON_INIT_RETURN
 )
-SEASON_CREATED_LABEL = "L_70001bd140:;"
+# These sites are interior instructions, not generated basic-block labels.
+# Match the verified 2.7.6 function and the exact adjacent generated-C sequence.
+SEASON_CREATED_ENTRY = "void f_70001bd030(Cpu *c) {"
+SEASON_CREATED_ORIGINAL = (
+    "    { uint64_t ea = c->x[8] + 0x90ull; uint64_t v = LD32(ea); c->x[21] = (uint64_t)(v); }\n"
+)
+SEASON_CREATED_SUFFIX = (
+    "    { uint64_t ea = c->x[0] + 0x18ull; uint64_t v = LD64(ea); c->x[22] = (uint64_t)(v); }\n"
+    "    if (c->x[22] == 0) { goto L_70001bd14c; }\n"
+)
+SEASON_CREATED_ANCHOR = SEASON_CREATED_ORIGINAL + SEASON_CREATED_SUFFIX
 SEASON_CREATED_TAG = "/* d3_gen_patch_276.py: season created */"
+SEASON_CREATED_PATCHED_ANCHOR = (
+    "    { int season_ = d3_mods_season(); if (season_ > 0) { c->x[21] = (uint32_t)season_; } else {\n"
+    + SEASON_CREATED_ORIGINAL
+    + f"    }} }}  {SEASON_CREATED_TAG}\n"
+    + SEASON_CREATED_SUFFIX
+)
 SEASON_CONFIRM_ENTRY = "void f_7000351cb0(Cpu *c) {"
 SEASON_CONFIRM_ANCHOR = "    if (COND_NE(c)) { goto L_7000351cec; }\n"
 SEASON_CONFIRM_DECL = "int d3_mods_season_confirm(Cpu *c);  /* d3_gen_patch_276.py */\n"
@@ -56,8 +72,30 @@ SEASON_CONFIRM_TAG = "/* d3_gen_patch_276.py: season confirmation */"
 SEASON_DROP2_ANCHOR = "    c->x[30] = 0x700089788cull; f_700050e700(c);\n"
 SEASON_DROP2_TARGET = "L_70008978f4:;"
 SEASON_DROP2_TAG = "/* d3_gen_patch_276.py: SeasonDropUnlock2 */"
-GAME_COMMON_GATE_LABEL = "L_70004cacb8:;"
+GAME_COMMON_GATE_ENTRY = "void f_70004caba0(Cpu *c) {"
+GAME_COMMON_GATE_CALL = "    c->x[30] = 0x70004cacb4ull; f_700049f830(c);\n"
+GAME_COMMON_GATE_LOAD = (
+    "    { uint64_t ea = c->x[20] + 0x20ull; uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n"
+)
+GAME_COMMON_GATE_CONDITION = "    if (((c->x[8] >> 18) & 1) == 0) { goto L_70004caccc; }\n"
+GAME_COMMON_GATE_SUFFIX = (
+    "    { uint64_t ea = c->x[19] + 0x30ull; uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n"
+    "    c->x[8] = (uint32_t)((uint32_t)c->x[8] | 0x2ull);\n"
+    "    { uint64_t ea = c->x[19] + 0x30ull; ST32(ea, (uint32_t)c->x[8]); }\n"
+    "    { uint64_t ea = c->x[20] + 0x20ull; uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n"
+    "L_70004caccc:;\n"
+    "    if (((c->x[8] >> 20) & 1) == 0) { goto L_70004cacdc; }\n"
+)
+GAME_COMMON_GATE_ANCHOR = GAME_COMMON_GATE_CALL + GAME_COMMON_GATE_LOAD + GAME_COMMON_GATE_CONDITION + GAME_COMMON_GATE_SUFFIX
 GAME_COMMON_GATE_TAG = "/* d3_gen_patch_276.py: GameCommonData seasonal gate */"
+GAME_COMMON_GATE_PATCHED_ANCHOR = (
+    GAME_COMMON_GATE_CALL
+    + GAME_COMMON_GATE_LOAD
+    + "    if (d3_mods_season() <= 0) {\n"
+    + GAME_COMMON_GATE_CONDITION
+    + f"    }}  {GAME_COMMON_GATE_TAG}\n"
+    + GAME_COMMON_GATE_SUFFIX
+)
 D3_VARIANT_SITES = {
     0x1DCFA4: (0x1101E108, (0x11000508,)),  # instant-enchant ADD W8, W8, #1 when the craft cheat is enabled
 }
@@ -195,10 +233,10 @@ UI_PLAY_INSERT = f"    d3_ui_play_seen((uint32_t)c->x[0], c->x[30]);  {UI_PLAY_T
 _applied = False
 _season_entries_applied = set()
 _season_init_applied = 0
-_season_created_applied = False
+_season_created_applied = 0
 _season_confirm_applied = False
 _season_drop2_applied = False
-_game_common_gate_applied = False
+_game_common_gate_applied = 0
 _season_service_applied = set()
 _instant_enchant_applied = False
 _menu_applied = False
@@ -324,32 +362,43 @@ def apply_text(fn: str, text: str) -> str:
         _season_init_applied += 1
 
     if SEASON_CREATED_TAG in text:
-        _season_created_applied = True
-    elif SEASON_CREATED_LABEL in text:
-        if text.count(SEASON_CREATED_LABEL) != 1:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: season-created label is ambiguous")
-        position = text.find(SEASON_CREATED_LABEL)
-        if _function_region(text, position) is None:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season-created label")
-        pattern = re.compile(re.escape(SEASON_CREATED_LABEL) + r"\n(?P<indent>[ \t]+)(?P<statement>[^\n]+)\n")
-        match = pattern.search(text)
-        if match is None:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: season-created instruction is missing")
-        old = match.group(0)
-        new = (
-            f"{SEASON_CREATED_LABEL}\n"
-            f"    {{ int season_ = d3_mods_season(); if (season_ > 0) {{ c->x[21] = (uint32_t)season_; }} else {{\n"
-            f"{match.group('indent')}{match.group('statement')}\n"
-            f"    }} }}  {SEASON_CREATED_TAG}\n"
-        )
-        text = text.replace(old, new, 1)
+        if text.count(SEASON_CREATED_TAG) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season-created patch tag is duplicated")
+        if text.count(SEASON_CREATED_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched season-created function entry is missing or ambiguous")
+        position = text.find(SEASON_CREATED_ENTRY)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season-created patch")
+        start, end = region
+        body = text[start:end]
+        if (body.count(SEASON_CREATED_PATCHED_ANCHOR) != 1 or
+                text.count(SEASON_CREATED_PATCHED_ANCHOR) != 1 or
+                body.count(SEASON_CREATED_ORIGINAL) != 1 or
+                text.count(SEASON_CREATED_ORIGINAL) != 1):
+            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched season-created layout is incomplete or ambiguous")
+        _season_created_applied += 1
+    elif SEASON_CREATED_ENTRY in text:
+        if text.count(SEASON_CREATED_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season-created function entry is ambiguous")
+        position = text.find(SEASON_CREATED_ENTRY)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season-created target")
+        start, end = region
+        body = text[start:end]
+        if body.count(SEASON_CREATED_ANCHOR) != 1 or text.count(SEASON_CREATED_ANCHOR) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: verified 2.7.6 season-created sequence is missing or ambiguous")
+        text = text[:start] + body.replace(SEASON_CREATED_ANCHOR, SEASON_CREATED_PATCHED_ANCHOR, 1) + text[end:]
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
         if SEASON_DECL not in text:
             if include:
                 text = text[:include.end()] + SEASON_DECL + text[include.end():]
             else:
                 raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-created declaration after includes")
-        _season_created_applied = True
+        _season_created_applied += 1
+    elif SEASON_CREATED_ORIGINAL in text or SEASON_CREATED_TAG in text:
+        raise SystemExit(f"d3_gen_patch_276: {fn}: season-created instruction appeared outside its verified function")
 
     if SEASON_CONFIRM_TAG in text:
         _season_confirm_applied = True
@@ -405,32 +454,44 @@ def apply_text(fn: str, text: str) -> str:
         _season_drop2_applied = True
 
     if GAME_COMMON_GATE_TAG in text:
-        _game_common_gate_applied = True
-    elif GAME_COMMON_GATE_LABEL in text:
-        if text.count(GAME_COMMON_GATE_LABEL) != 1:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal gate label is ambiguous")
-        position = text.find(GAME_COMMON_GATE_LABEL)
-        if _function_region(text, position) is None:
+        if text.count(GAME_COMMON_GATE_TAG) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal gate patch tag is duplicated")
+        if text.count(GAME_COMMON_GATE_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched GameCommonData function entry is missing or ambiguous")
+        position = text.find(GAME_COMMON_GATE_ENTRY)
+        region = _function_region(text, position)
+        if region is None:
             raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing GameCommonData seasonal gate")
-        pattern = re.compile(re.escape(GAME_COMMON_GATE_LABEL) + r"\n(?P<indent>[ \t]+)(?P<statement>[^\n]+)\n")
-        match = pattern.search(text)
-        if match is None:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal gate instruction is missing")
-        old = match.group(0)
-        new = (
-            f"{GAME_COMMON_GATE_LABEL}\n"
-            f"    if (d3_mods_season() <= 0) {{\n"
-            f"{match.group('indent')}{match.group('statement')}\n"
-            f"    }}  {GAME_COMMON_GATE_TAG}\n"
-        )
-        text = text.replace(old, new, 1)
+        start, end = region
+        body = text[start:end]
+        if (body.count(GAME_COMMON_GATE_PATCHED_ANCHOR) != 1 or
+                text.count(GAME_COMMON_GATE_PATCHED_ANCHOR) != 1 or
+                body.count(GAME_COMMON_GATE_CONDITION) != 1 or
+                text.count(GAME_COMMON_GATE_CONDITION) != 1 or
+                body.count(GAME_COMMON_GATE_ANCHOR) != 0):
+            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched GameCommonData seasonal gate layout is incomplete or ambiguous")
+        _game_common_gate_applied += 1
+    elif GAME_COMMON_GATE_ENTRY in text:
+        if text.count(GAME_COMMON_GATE_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal gate function entry is ambiguous")
+        position = text.find(GAME_COMMON_GATE_ENTRY)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing GameCommonData seasonal gate")
+        start, end = region
+        body = text[start:end]
+        if body.count(GAME_COMMON_GATE_ANCHOR) != 1 or text.count(GAME_COMMON_GATE_ANCHOR) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: verified 2.7.6 GameCommonData seasonal-gate sequence is missing or ambiguous")
+        text = text[:start] + body.replace(GAME_COMMON_GATE_ANCHOR, GAME_COMMON_GATE_PATCHED_ANCHOR, 1) + text[end:]
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
         if SEASON_DECL not in text:
             if include:
                 text = text[:include.end()] + SEASON_DECL + text[include.end():]
             else:
                 raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place GameCommonData gate declaration after includes")
-        _game_common_gate_applied = True
+        _game_common_gate_applied += 1
+    elif GAME_COMMON_GATE_CONDITION in text or GAME_COMMON_GATE_TAG in text:
+        raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal-gate instruction appeared outside its verified function")
 
     for hook_id, entry, insertion, tag in SEASON_SERVICE_PATCHES:
         if tag in text:
@@ -721,14 +782,22 @@ def check_applied() -> None:
         raise SystemExit(
             f"d3_gen_patch_276: offline-season initialization target coverage is {_season_init_applied}, expected exactly one"
         )
-    if not _season_created_applied:
+    if _season_created_applied == 0:
         raise SystemExit("d3_gen_patch_276: SetGameParamsForHero season-created target was not found in generated main C")
+    if _season_created_applied != 1:
+        raise SystemExit(
+            f"d3_gen_patch_276: SetGameParamsForHero season-created target coverage is {_season_created_applied}, expected exactly one"
+        )
     if not _season_confirm_applied:
         raise SystemExit("d3_gen_patch_276: hero season-confirmation target was not found in generated main C")
     if not _season_drop2_applied:
         raise SystemExit("d3_gen_patch_276: SeasonDropUnlock2 target was not found in generated main C")
-    if not _game_common_gate_applied:
+    if _game_common_gate_applied == 0:
         raise SystemExit("d3_gen_patch_276: GameCommonData seasonal gate target was not found in generated main C")
+    if _game_common_gate_applied != 1:
+        raise SystemExit(
+            f"d3_gen_patch_276: GameCommonData seasonal gate target coverage is {_game_common_gate_applied}, expected exactly one"
+        )
     if _season_service_applied != {1, 2}:
         missing = sorted({1, 2} - _season_service_applied)
         raise SystemExit(f"d3_gen_patch_276: season service target(s) {missing} were not found in generated main C")

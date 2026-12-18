@@ -340,10 +340,10 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         d3_gen_patch_276._applied = False
         d3_gen_patch_276._season_entries_applied = set()
         d3_gen_patch_276._season_init_applied = 0
-        d3_gen_patch_276._season_created_applied = False
+        d3_gen_patch_276._season_created_applied = 0
         d3_gen_patch_276._season_confirm_applied = False
         d3_gen_patch_276._season_drop2_applied = False
-        d3_gen_patch_276._game_common_gate_applied = False
+        d3_gen_patch_276._game_common_gate_applied = 0
         d3_gen_patch_276._season_service_applied = set()
         d3_gen_patch_276._instant_enchant_applied = False
         d3_gen_patch_276._menu_applied = False
@@ -358,6 +358,50 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         d3_gen_patch_276._ui_sound_applied = False
         d3_gen_patch_276._ui_play_applied = False
         self.patcher = d3_gen_patch_276
+
+    def _mark_all_required_coverage(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = 1
+        self.patcher._season_created_applied = 1
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = 1
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = 1
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+
+    def test_season_created_and_game_common_anchors_have_cross_checked_276_evidence(self):
+        evidence = json.loads((ROOT / "ida_verified_season_layout_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["analysis_base"], "0x7100000000")
+        self.assertEqual(evidence["generator_guest_base"], "0x7000000000")
+        created = evidence["sites"]["season_created"]
+        self.assertEqual(created["function"]["module_offset"], "0x1bd030")
+        self.assertEqual(created["patch_site"]["module_offset"], "0x1bd140")
+        self.assertEqual(created["patch_site"]["instruction"], "LDR W21, [X8,#0x90]")
+        self.assertEqual(
+            int(created["patch_site"]["generator_guest_address"], 16),
+            0x7000000000 + int(created["patch_site"]["module_offset"], 16),
+        )
+        self.assertIn("[OK/exact] SetGameParamsHero", created["cross_checks"]["d3_pc_test"]["mapping"])
+        self.assertIn("offsets_patch_only.inl:113", created["cross_checks"]["d3hack"]["source"])
+        gate = evidence["sites"]["game_common_gate"]
+        self.assertEqual(gate["function"]["module_offset"], "0x4caba0")
+        self.assertEqual(gate["patch_site"]["module_offset"], "0x4cacb8")
+        self.assertEqual(gate["patch_site"]["instruction"], "TBZ W8, #0x12, loc_71004CACCC")
+        self.assertIn("d3-pc-test", gate["cross_checks"]["d3_pc_test"]["source"])
+        self.assertIn("offsets_patch_only.inl:118", gate["cross_checks"]["d3hack"]["source"])
 
     def test_offline_season_initialized_gate_wraps_original_instruction(self):
         source = (
@@ -464,30 +508,32 @@ class D3SeasonPatch276Tests(unittest.TestCase):
     def test_offline_season_created_gate_wraps_original_instruction(self):
         source = (
             '#include "cpu.h"\n'
-            'void f_70001bd140(Cpu *c) {\n'
-            f'{self.patcher.SEASON_CREATED_LABEL}\n'
-            '    c->x[21] = (uint64_t)(v);\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            f'{self.patcher.SEASON_CREATED_ANCHOR}'
             '    return;\n'
             '}\n'
         )
-        patched = self.patcher.apply_text("main_070.c", source)
+        patched = self.patcher.apply_text("main_036.c", source)
         self.assertIn("int season_ = d3_mods_season(); if (season_ > 0)", patched)
         self.assertIn("c->x[21] = (uint32_t)season_;", patched)
-        self.assertIn("    c->x[21] = (uint64_t)(v);", patched)
+        self.assertIn(self.patcher.SEASON_CREATED_ORIGINAL, patched)
+        self.assertIn(self.patcher.SEASON_CREATED_SUFFIX, patched)
+        self.assertIn(self.patcher.SEASON_CREATED_PATCHED_ANCHOR, patched)
         self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
-        self.assertTrue(self.patcher._season_created_applied)
+        self.assertEqual(patched.count(self.patcher.SEASON_CREATED_TAG), 1)
+        self.assertEqual(self.patcher._season_created_applied, 1)
         self.assertIn(self.patcher.SEASON_DECL, patched)
         self.patcher._season_confirm_applied = True
         self.patcher._season_drop2_applied = True
-        self.patcher._game_common_gate_applied = True
+        self.patcher._game_common_gate_applied = 1
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
         self.patcher._applied = True
         self.patcher._season_entries_applied = {1, 2}
-        self.patcher._season_init_applied = True
+        self.patcher._season_init_applied = 1
         self.patcher._menu_applied = True
         self.patcher._menu_label_applied = True
-        self.patcher._menu_button_applied = True
+        self.patcher._menu_button_applied = 1
         self.patcher._options_tabs_applied = {1, 2}
         self.patcher._online_status_applied = set(range(1, 7))
         self.patcher._map_hints_applied = 4
@@ -502,7 +548,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._applied = True
         self.patcher._season_entries_applied = {1, 2}
         self.patcher._season_init_applied = True
-        self.patcher._season_created_applied = False
+        self.patcher._season_created_applied = 0
         self.patcher._menu_applied = True
         self.patcher._menu_label_applied = True
         self.patcher._menu_button_applied = True
@@ -518,25 +564,46 @@ class D3SeasonPatch276Tests(unittest.TestCase):
             self.patcher.check_applied()
 
     def test_offline_season_created_gate_requires_single_instruction_anchor(self):
-        missing_instruction = (
+        missing_target = (
             '#include "cpu.h"\n'
-            'void f_70001bd140(Cpu *c) {\n'
-            f'{self.patcher.SEASON_CREATED_LABEL}\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
             '}\n'
         )
-        with self.assertRaisesRegex(SystemExit, "season-created instruction is missing"):
-            self.patcher.apply_text("main_070.c", missing_instruction)
-        duplicate_label = (
+        with self.assertRaisesRegex(SystemExit, "verified 2.7.6 season-created sequence is missing or ambiguous"):
+            self.patcher.apply_text("main_036.c", missing_target)
+        altered_anchor = self.patcher.SEASON_CREATED_ANCHOR.replace("+ 0x90ull", "+ 0x94ull", 1)
+        wrong_layout = (
             '#include "cpu.h"\n'
-            'void f_70001bd140(Cpu *c) {\n'
-            f'{self.patcher.SEASON_CREATED_LABEL}\n'
-            '    c->x[21] = 0;\n'
-            f'{self.patcher.SEASON_CREATED_LABEL}\n'
-            '    c->x[21] = 0;\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            f'{altered_anchor}'
             '}\n'
         )
-        with self.assertRaisesRegex(SystemExit, "season-created label is ambiguous"):
-            self.patcher.apply_text("main_070.c", duplicate_label)
+        with self.assertRaisesRegex(SystemExit, "verified 2.7.6 season-created sequence is missing or ambiguous"):
+            self.patcher.apply_text("main_036.c", wrong_layout)
+        duplicate_anchor = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            f'{self.patcher.SEASON_CREATED_ANCHOR}'
+            f'{self.patcher.SEASON_CREATED_ANCHOR}'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "verified 2.7.6 season-created sequence is missing or ambiguous"):
+            self.patcher.apply_text("main_036.c", duplicate_anchor)
+
+    def test_offline_season_created_gate_rejects_duplicate_generation_coverage(self):
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            f'{self.patcher.SEASON_CREATED_ANCHOR}'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_036.c", source)
+        self.patcher.apply_text("main_036.c", patched)
+        self.assertEqual(self.patcher._season_created_applied, 2)
+        self._mark_all_required_coverage()
+        self.patcher._season_created_applied = 2
+        with self.assertRaisesRegex(SystemExit, "season-created target coverage is 2, expected exactly one"):
+            self.patcher.check_applied()
 
     def test_offline_season_confirm_callback_uses_runtime_override(self):
         source = (
@@ -636,37 +703,49 @@ class D3SeasonPatch276Tests(unittest.TestCase):
     def test_game_common_data_seasonal_gate_skips_original_condition_when_active(self):
         source = (
             '#include "cpu.h"\n'
-            'void f_70004cac00(Cpu *c) {\n'
-            f'{self.patcher.GAME_COMMON_GATE_LABEL}\n'
-            '    if (COND_TBZ(c, 0x12)) { goto L_70004caccC; }\n'
+            f'{self.patcher.GAME_COMMON_GATE_ENTRY}\n'
+            f'{self.patcher.GAME_COMMON_GATE_ANCHOR}'
             '    return;\n'
             '}\n'
         )
-        patched = self.patcher.apply_text("main_common.c", source)
+        patched = self.patcher.apply_text("main_094.c", source)
         self.assertIn("if (d3_mods_season() <= 0)", patched)
-        self.assertIn("    if (COND_TBZ(c, 0x12)) { goto L_70004caccC; }", patched)
+        self.assertIn(self.patcher.GAME_COMMON_GATE_PATCHED_ANCHOR, patched)
+        self.assertNotIn(self.patcher.GAME_COMMON_GATE_ANCHOR, patched)
         self.assertIn(self.patcher.GAME_COMMON_GATE_TAG, patched)
         self.assertIn(self.patcher.SEASON_DECL, patched)
-        self.assertTrue(self.patcher._game_common_gate_applied)
+        self.assertEqual(self.patcher._game_common_gate_applied, 1)
 
-    def test_game_common_data_seasonal_gate_requires_following_instruction(self):
+    def test_game_common_data_seasonal_gate_rejects_missing_or_changed_sequence(self):
+        altered_anchor = self.patcher.GAME_COMMON_GATE_ANCHOR.replace(">> 18", ">> 19", 1)
         source = (
             '#include "cpu.h"\n'
-            'void f_70004cac00(Cpu *c) {\n'
-            f'{self.patcher.GAME_COMMON_GATE_LABEL}\n'
+            f'{self.patcher.GAME_COMMON_GATE_ENTRY}\n'
+            f'{altered_anchor}'
             '}\n'
         )
-        with self.assertRaisesRegex(SystemExit, "GameCommonData seasonal gate instruction is missing"):
-            self.patcher.apply_text("main_common.c", source)
+        with self.assertRaisesRegex(SystemExit, "verified 2.7.6 GameCommonData seasonal-gate sequence is missing or ambiguous"):
+            self.patcher.apply_text("main_094.c", source)
+
+    def test_game_common_data_seasonal_gate_rejects_duplicate_instruction_sequence(self):
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.GAME_COMMON_GATE_ENTRY}\n'
+            f'{self.patcher.GAME_COMMON_GATE_ANCHOR}'
+            f'{self.patcher.GAME_COMMON_GATE_ANCHOR}'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "verified 2.7.6 GameCommonData seasonal-gate sequence is missing or ambiguous"):
+            self.patcher.apply_text("main_094.c", source)
 
     def test_game_common_data_seasonal_gate_requires_full_generation_coverage(self):
         self.patcher._applied = True
         self.patcher._season_entries_applied = {1, 2}
         self.patcher._season_init_applied = True
-        self.patcher._season_created_applied = True
+        self.patcher._season_created_applied = 1
         self.patcher._season_confirm_applied = True
         self.patcher._season_drop2_applied = True
-        self.patcher._game_common_gate_applied = False
+        self.patcher._game_common_gate_applied = 0
         self.patcher._menu_applied = True
         self.patcher._menu_label_applied = True
         self.patcher._menu_button_applied = True
@@ -679,6 +758,21 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._ui_sound_applied = True
         self.patcher._ui_play_applied = True
         with self.assertRaisesRegex(SystemExit, "GameCommonData seasonal gate target was not found"):
+            self.patcher.check_applied()
+
+    def test_game_common_data_seasonal_gate_rejects_duplicate_generation_coverage(self):
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.GAME_COMMON_GATE_ENTRY}\n'
+            f'{self.patcher.GAME_COMMON_GATE_ANCHOR}'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_094.c", source)
+        self.patcher.apply_text("main_094.c", patched)
+        self.assertEqual(self.patcher._game_common_gate_applied, 2)
+        self._mark_all_required_coverage()
+        self.patcher._game_common_gate_applied = 2
+        with self.assertRaisesRegex(SystemExit, "GameCommonData seasonal gate target coverage is 2, expected exactly one"):
             self.patcher.check_applied()
 
     def test_offline_season_service_queries_override_state_and_number(self):
