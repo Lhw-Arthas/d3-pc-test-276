@@ -1,0 +1,1611 @@
+// Controller input: SDL keyboard/gamepad -> nn::hid Npad state.
+//
+// Both go through the player's bindings (runtime/hle/bindings.c, defaults there: keyboard WASD left stick, arrows
+// d-pad, K/J/L/I = A/B/X/Y, Q/E = L/R, 1/3 = ZL/ZR, Enter / Backspace = Plus / Minus, numpad 8/4/5/6 right stick;
+// controller by position, Switch A = east).
+#include <SDL3/SDL.h>
+#include <ctype.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../hle.h"
+#include "../game_addresses.h"
+#include "../kernel.h"
+#include "../nvn/nvn.h"
+#include "../nvn/renderer.h"
+#include "../settings.h"
+#include "../input_bind.h"
+#include "../rumble.h"
+#include "../led.h"
+#include "../ui/menu.h"
+
+enum {
+    BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
+    BTN_LEFT, BTN_UP, BTN_RIGHT, BTN_DOWN
+};
+
+_Static_assert(BTN_DOWN == BIND_DOWN && BTN_ZL == BIND_ZL, "bindings follow the button bits");
+
+static _Atomic uint64_t key_buttons, pad_buttons;
+static _Atomic int32_t pad_lx, pad_ly, pad_rx, pad_ry;  // (the keyboard's sticks: key_sticks, read as the game polls)
+static uint8_t keys_down[SDL_SCANCODE_COUNT];
+static SDL_Gamepad *pad;
+
+// ------------------------------------------------------------------ Diablo III couch co-op: players 2-4
+// Player 1 is `pad` (as before). Every further controller that connects gets the next free player slot (2, 3, 4) and
+// keeps it until it disconnects: its presses never take player 1 over (in Link's Awakening any pad's press made it
+// the game's). The game reads each player with GetNpadStates(id 1..3); its controller-change event for that id is
+// signalled when a slot fills or empties, so the game notices the new player. Same button layout for every player.
+static SDL_Gamepad *coop_pad[4];  // [1..3]
+static _Atomic uint64_t coop_buttons[4];
+static _Atomic int32_t coop_lx[4], coop_ly[4], coop_rx[4], coop_ry[4];
+// Controls > Stick dead zone / Stick sensitivity (idea from NSD3Recomp, own code): a round dead zone (the stick reads
+// 0 inside it, the rest rescaled so movement still starts at 0) and a sensitivity that reaches full tilt sooner
+// (above 100%) or later (below). 0% / 100%: the raw stick, as before.
+static void stick_shape(int32_t *x, int32_t *y) {
+    int dz = g_settings.stick_deadzone, sens = g_settings.stick_sens;
+    if (dz <= 0 && (sens <= 0 || sens == 100)) return;
+    double fx = *x / 32767.0, fy = *y / 32767.0, r = sqrt(fx * fx + fy * fy);
+    double d = dz / 100.0;
+    if (r <= d || r <= 1e-6) { *x = *y = 0; return; }
+    double m = (r - d) / (1 - d) * (sens > 0 ? sens / 100.0 : 1);
+    if (m > 1) m = 1;
+    fx *= m / r, fy *= m / r;
+    *x = (int32_t)lround(fx * 32767), *y = (int32_t)lround(fy * 32767);
+}
+static void *coop_style_ev[4];    // KEvent* bound by BindNpadStyleSetUpdateEvent, per player id
+static bool coop_fake[4];         // (test: D3_TEST_P2_AT / D3_TEST_P2, a scripted player 2 with no controller)
+static int coop_slot_of(SDL_JoystickID id) {
+    for (int i = 1; i < 4; i++)
+        if (coop_pad[i] && SDL_GetGamepadID(coop_pad[i]) == id) return i;
+    return 0;
+}
+static void coop_remove(SDL_JoystickID id);
+static _Atomic int64_t sampling;
+static bool host_test;  // scripted runs must not vibrate the user's controller
+
+// Guest IPC threads publish values; only the UI thread touches SDL's pad.
+// The lock also makes paired value snapshots consistent with permission/reset.
+static SDL_SpinLock rumble_lock;
+static RumbleValue rumble_values[2];
+static bool rumble_allowed = true;
+static _Atomic uint64_t rumble_frame_ms;
+static uint16_t rumble_last_lo, rumble_last_hi;
+static uint64_t rumble_last_ms;
+static bool rumble_warned;
+
+static void rumble_clear(void) {
+    SDL_LockSpinlock(&rumble_lock);
+    memset(rumble_values, 0, sizeof rumble_values);
+    SDL_UnlockSpinlock(&rumble_lock);
+}
+void input_rumble_send(uint32_t h, const RumbleValue *v) {
+    int side = rumble_side(h);
+    SDL_LockSpinlock(&rumble_lock);
+    if (side < 0) { SDL_UnlockSpinlock(&rumble_lock); return; }
+    if (rumble_allowed) rumble_values[side] = *v;
+    SDL_UnlockSpinlock(&rumble_lock);
+}
+RumbleValue input_rumble_get(uint32_t h) {
+    RumbleValue v = {0, 160, 0, 320};
+    int side = rumble_side(h);
+    SDL_LockSpinlock(&rumble_lock);
+    if (side >= 0 && rumble_allowed) v = rumble_values[side];
+    SDL_UnlockSpinlock(&rumble_lock);
+    return v;  // requested value, not physical motor feedback
+}
+void input_rumble_permit(bool allowed) {
+    SDL_LockSpinlock(&rumble_lock);
+    rumble_allowed = allowed;
+    if (!allowed) memset(rumble_values, 0, sizeof rumble_values);
+    SDL_UnlockSpinlock(&rumble_lock);
+}
+bool input_rumble_permitted(void) {
+    SDL_LockSpinlock(&rumble_lock);
+    bool allowed = rumble_allowed;
+    SDL_UnlockSpinlock(&rumble_lock);
+    return allowed;
+}
+void input_rumble_poll(void) {
+    uint64_t now = SDL_GetTicks();
+    uint64_t last_frame = atomic_load(&rumble_frame_ms);
+    uint16_t lo = 0, hi = 0;
+    // Switch values are latched until changed: they contain no duration.
+    // Renew SDL's 250 ms effect every 100 ms while frames are progressing.
+    // A stalled render/UI thread therefore cannot leave an infinite effect.
+    // This watchdog is a host policy, not a duration supplied by the game.
+    bool suppress = (now > last_frame && now - last_frame > 250) || !pad || host_test || !g_settings.rumble || menu_is_open() ||
+                    !SDL_GetKeyboardFocus();
+    SDL_LockSpinlock(&rumble_lock);
+    if (suppress) memset(rumble_values, 0, sizeof rumble_values);
+    else if (rumble_allowed) {
+        rumble_mix(rumble_values, &lo, &hi);
+        int pct = g_settings.rumble_strength;  // (Controls tab: Intensity)
+        if (pct > 0 && pct < 100) lo = (uint16_t)(lo * pct / 100), hi = (uint16_t)(hi * pct / 100);
+    }
+    SDL_UnlockSpinlock(&rumble_lock);
+    if (pad && (lo != rumble_last_lo || hi != rumble_last_hi ||
+                ((lo || hi) && now - rumble_last_ms >= 100))) {
+        if (!SDL_RumbleGamepad(pad, lo, hi, (lo || hi) ? 250 : 0) && !rumble_warned) {
+            LOG("[rumble] unavailable: %s\n", SDL_GetError());
+            rumble_warned = true;  // keyboard/non-rumble pads are still usable
+        }
+        rumble_last_ms = now;
+    }
+    rumble_last_lo = lo; rumble_last_hi = hi;
+}
+void input_rumble_stop(void) {  // UI thread: also called before normal app exit
+    rumble_clear();
+    atomic_store(&rumble_frame_ms, 0);
+    if (pad) SDL_RumbleGamepad(pad, 0, 0, 0);
+    rumble_last_lo = rumble_last_hi = 0;
+}
+RT_ON_RESET(input_rumble_reset) {
+    input_rumble_stop();
+    input_rumble_permit(true);
+}
+
+// Controller light (runtime/led.h): the light bar of the game's controller shows Link's health. UI thread only.
+// While the option is off (or nothing is in play) SDL_SetGamepadLED is never called: the one call that hands the
+// light back is made when we stop owning it.
+int game_in_play(void);                // hle/warp.c
+int cheats_link_health(int *max);      // ui/cheats.mm
+static SDL_JoystickID led_pad_id;      // the pad the state below is about
+static bool led_capable, led_lit;      // it has an RGB light / we set its colour
+static LedColor led_last;
+static uint64_t led_last_ms, led_log_ms, led_hurt_ms;
+static int led_prev_hp = -1, led_prev_max;
+
+static void led_forget(void) { led_lit = false, led_prev_hp = -1, led_pad_id = 0; }
+static void led_restore(const char *why) {
+    if (led_lit && pad) {
+        LedColor c = led_default_color(SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS4, SDL_GetGamepadPlayerIndex(pad));
+        SDL_SetGamepadLED(pad, c.r, c.g, c.b);
+        LOG("[led] %s: controller colour restored\n", why);
+    }
+    led_lit = false, led_prev_hp = -1;
+}
+void input_led_stop(void) { led_restore("quit"); }  // before exit / teardown
+static void led_atexit(void) { led_restore("exit"); }
+RT_ON_RESET(input_led_reset) { led_restore("reset"); }
+
+void input_led_poll(void) {
+    if (!pad || host_test) { led_forget(); return; }
+    SDL_JoystickID id = SDL_GetGamepadID(pad);
+    if (id != led_pad_id) {
+        led_forget();
+        led_pad_id = id;
+        led_capable = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false);
+        if (led_capable) LOG("[led] %s has a light\n", SDL_GetGamepadName(pad));
+    }
+    if (!led_capable) return;
+    if (!g_settings.controller_light) { led_restore("off"); return; }
+    int max = 0, hp = game_in_play() ? cheats_link_health(&max) : -1;
+    if (hp < 0 || max <= 0) { led_restore("not in play"); return; }
+    uint64_t now = SDL_GetTicks();
+    if (led_prev_hp >= 0 && hp < led_prev_hp && max == led_prev_max) led_hurt_ms = now;
+    if (led_prev_hp < 0) led_hurt_ms = 0;  // (entering play: no flash)
+    led_prev_hp = hp, led_prev_max = max;
+    LedColor c = led_health_color(hp, max, now, led_hurt_ms ? now - led_hurt_ms : UINT64_MAX);
+    if (led_lit && (led_equal(c, led_last) || now - led_last_ms < LED_MIN_INTERVAL_MS)) return;
+    if (!SDL_SetGamepadLED(pad, c.r, c.g, c.b)) {
+        LOG("[led] unavailable: %s\n", SDL_GetError());
+        led_capable = false;
+        return;
+    }
+    static bool registered;
+    if (!registered) registered = true, atexit(led_atexit);
+    if (!led_lit || now - led_log_ms >= 1000) {  // (the pulse changes it all the time: one line a second at most)
+        LOG("[led] %d,%d,%d (health %d/%d quarter-hearts%s)\n", c.r, c.g, c.b, hp, max,
+            led_hurt_ms && now - led_hurt_ms < LED_FLASH_MS ? ", hurt" : "");
+        led_log_ms = now;
+    }
+    led_lit = true, led_last = c, led_last_ms = now;
+}
+
+// Host keys / buttons held by a test script (LARECOMP_HOST_INPUT, input_frame): they go through the bindings
+static uint8_t test_keys[SDL_SCANCODE_COUNT];
+static _Atomic uint32_t test_pad;
+static _Atomic int32_t test_lx, test_ly;  // (a resting stick's drift: "lstick" in LARECOMP_HOST_INPUT)
+
+static int held_key(int sc) { return sc > 0 && sc < SDL_SCANCODE_COUNT && (keys_down[sc] || test_keys[sc]); }
+
+// Through the bindings (runtime/hle/bindings.c: g_bind_key), read on every key event, so a rebind applies at once.
+static void recompute_keyboard(void) {
+    uint64_t b = 0;
+    for (int i = 0; i < BIND_PAD_COUNT; i++)
+        if (held_key(g_bind_key[i])) b |= 1ull << i;
+    key_buttons = b;
+
+}
+
+// Diablo III's shoulders differ by screen, as on PS4: in play L1 = potion (the Switch's R), L2 = target lock (L),
+// R1 / R2 = skills (ZL / ZR) - bindings.c; in its menus (inventory, skills, pause...) the tabs move with the Switch's
+// L / R, which PS4 has on L1 / R1 (the tester 2026-11-15: L2 / L1 moved the tabs). While such a menu is open (below) the
+// shoulders go to L / R / ZL / ZR by position.
+int d3_menu_open(void) {  // (also the prompt atlas's labels: nvn/texpatch.c, vulkan/textures.c)
+    extern Module g_modules[4];
+    extern int g_nmodules;
+    if (!game_is_d3() || g_nmodules < 1 || g_modules[0].size <= 0x18426b0) return 0;
+    static int last = -1;
+    static uint32_t last_word;
+    static int log_on = -1;
+    if (log_on < 0) log_on = getenv("D3_LOG_MENU_LAYOUT") != NULL;
+    int m;
+    uint32_t word = *(volatile uint32_t *)(uintptr_t)(g_modules[0].base + 0x1830d90);
+    // The word at main+0x1830d90 is 0xfeffffff in play and the world's dim colour (0x..838383) while any window covers
+    // it: inventory (and its Skills / Paragon / Follower / Quests tabs), pause, map, vendors, the artisans, the stash -
+    // found by comparing memory dumps (GitHub #2). The byte at main+0x18426b0 (1 while the inventory, pause or map has
+    // the controller) was the first sign used, but it is also 1 for a moment in a fight - while A is held on something
+    // the hero can act on (hidden test 2026-11-28: on with each such A press, off at its release, world not dimmed):
+    // the shoulders then took the menus' layout and a skill on R1 moved to L2 mid-fight (GitHub #23). So it only counts
+    // with the world dimmed too, where the word alone already says so.
+    // (GitHub #61) In play the word is white, but not always 0xfeffffff: a level-1 hero in Act I's first areas has
+    // 0xffffffff, and only for ~6 s after a potion 0xfeffffff (laptop runs i61_reborn2 / i61_potion). The exact test
+    // took play there for a menu: the mouse's left click was A ("Menus only" too), the keyboard stick turned at the
+    // menus' slow speed. So any near-white word (each colour >= 0xf0, alpha not looked at) counts as not dimmed.
+    int flag = *(volatile uint8_t *)(uintptr_t)(g_modules[0].base + 0x18426b0) != 0;
+    int white = (word >> 16 & 0xff) >= 0xf0 && (word >> 8 & 0xff) >= 0xf0 && (word & 0xff) >= 0xf0;
+    if (!white) m = flag ? 1 : 2;
+    else {
+        // (outside the world - the main menu and its pages: Options, Challenges, Hero Profile... - the game's flag stays
+        // 0, so the in-play layout applied there: R1 was ZL, which switches nothing - GitHub #2, "the right bumper doesn't
+        // work when navigating between tabs in some menus". No world drawn in the last second: the menus' layout too.)
+        extern uint64_t d3_world_seen_ns(void);
+        extern uint64_t SDL_GetTicksNS(void);
+        uint64_t w = d3_world_seen_ns();
+        m = !w || SDL_GetTicksNS() - w > 1000000000ull ? 3 : flag ? 4 : 0;
+    }
+    static int words_on = -1, last_flag = -1;
+    if (words_on < 0) words_on = getenv("D3_LOG_MENU_WORDS") != NULL;
+    if (words_on && (word != last_word || flag != last_flag)) {  // (GitHub #33: every change of the two signals)
+        extern uint64_t renderer_present_count(void);
+        LOG("[input] menu signals at frame %llu: word %#x, flag %d\n", (unsigned long long)renderer_present_count(), word, flag);
+    }
+    last_flag = flag;
+    if (log_on && (m != last || (m == 2 && word != last_word))) {
+        static const char *const why[] = {"play", "menus (the game's menu flag)", "menus (world dimmed)", "menus (no world)",
+                                          "play (the game's menu flag without a window: ignored)"};
+        LOG("[input] shoulder layout: %s, word %#x\n", why[m], word);
+    }
+    last = m, last_word = word;
+    return m != 0 && m != 4;
+}
+// Diablo III's game menu (pause: Options, Change Difficulty...) is the Switch's Minus, which the default layout puts on
+// the PlayStation touchpad. A pad without one (Xbox, Switch Pro, most others) had no way to open it (GitHub #2): there
+// View / Back is Minus, as on the Xbox One version; the PC Settings then open with View + Menu (runtime/ui/menu.mm).
+int d3_pad_view_is_minus(SDL_Gamepad *g) {
+    if (host_test && getenv("D3_TEST_NO_TOUCHPAD")) return game_is_d3();  // (test: scripted pad without a touchpad)
+    return game_is_d3() && g && g_bind_pad[BIND_MINUS] == SDL_GAMEPAD_BUTTON_TOUCHPAD && SDL_GetNumGamepadTouchpads(g) == 0;
+}
+static uint64_t d3_view_minus(SDL_Gamepad *g, uint32_t host) {
+    return d3_pad_view_is_minus(g) && (host >> SDL_GAMEPAD_BUTTON_BACK & 1) ? 1ull << BIND_MINUS : 0;
+}
+// (GitHub #33) A shoulder keeps the layout it was pressed in until it is let go. The layout used to be worked out again
+// at every controller event: R1 (a skill such as Teleport) still held when a window opened became the menus' R at the
+// next event - a slight stick move was enough - and the tab moved right by itself; a press and its release could also
+// land in different layouts. sh_latch[controller][L1, R1, L2, R2]: 0 = up, 1 = held in play, 2 = held in a menu.
+static const int k_sh_host[4] = {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PADB_LTRIGGER,
+                                 PADB_RTRIGGER};
+static const int k_sh_menu[4] = {BIND_L, BIND_R, BIND_ZL, BIND_ZR};
+static _Atomic uint8_t sh_latch[4][4];
+static int sh_index(int host) {
+    for (int k = 0; k < 4; k++)
+        if (k_sh_host[k] == host) return k;
+    return -1;
+}
+static uint64_t sh_play_bits(int host) {  // the game buttons bound to a host button in play
+    uint64_t b = 0;
+    for (int i = 0; i < BIND_PAD_COUNT; i++)
+        if (g_bind_pad[i] == host) b |= 1ull << i;
+    return b;
+}
+static int sh_menu_layout(int slot, int k, int menu_now) {  // (held now) the layout this shoulder was pressed in
+    uint8_t z = 0;
+    atomic_compare_exchange_strong(&sh_latch[slot][k], &z, (uint8_t)(menu_now ? 2 : 1));
+    return sh_latch[slot][k] == 2;
+}
+static uint64_t d3_menu_shoulders(int slot, uint64_t b, uint32_t host) {
+    const uint64_t four = (1ull << BIND_L) | (1ull << BIND_R) | (1ull << BIND_ZL) | (1ull << BIND_ZR);
+    int menu = d3_menu_open();
+    if (menu) b &= ~four;  // (in the menus these four come from the shoulders by position only)
+    for (int k = 0; k < 4; k++) {
+        if (!(host >> k_sh_host[k] & 1)) { sh_latch[slot][k] = 0; continue; }
+        if (sh_menu_layout(slot, k, menu)) b = (b & ~(sh_play_bits(k_sh_host[k]) & four)) | 1ull << k_sh_menu[k];
+        else b |= sh_play_bits(k_sh_host[k]);  // (held since before the window opened: its in-play button until let go)
+    }
+    return b;
+}
+
+// Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
+static void recompute_pad(void) {
+    uint32_t host = test_pad;
+    if (pad && !host_test) {
+        for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
+            if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)i)) host |= 1u << i;
+        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
+        if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
+    }
+    uint64_t b = 0;
+    for (int i = 0; i < BIND_PAD_COUNT; i++)
+        if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1)) b |= 1ull << i;
+    b = d3_menu_shoulders(0, b, host) | d3_view_minus(pad, host);
+    pad_buttons = b;
+    if (!pad || host_test) { pad_lx = test_lx, pad_ly = test_ly, pad_rx = pad_ry = 0; return; }
+    int32_t lx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX), ly = -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
+    int32_t rx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX), ry = -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+    stick_shape(&lx, &ly), stick_shape(&rx, &ry);
+    pad_lx = lx, pad_ly = ly, pad_rx = rx, pad_ry = ry;
+}
+
+// Every press reaches the game, however short. recompute_pad reads the pad as it is now, so a quick tap whose press
+// and release SDL hands over together (a Bluetooth pad's reports often come batched), or that fell between two of the
+// game's polls, never showed: the game's menus took a second press now and then. A press the game hasn't polled yet
+// that is released is still given to the game's next polls (fill_state). UI thread: note_press; game thread: the rest.
+static _Atomic uint64_t press_unseen;  // pressed (events), not yet in a state the game polled
+static _Atomic uint64_t tap_buttons;   // released while unseen: the game's next poll gets them
+static uint64_t pad_bits(int host, bool down) {  // the game buttons bound to host button `host` (SDL / PADB_*TRIGGER)
+    // (Diablo III's menus: the shoulders by position, as recompute_pad's d3_menu_shoulders. This path used the in-play
+    // layout - L1 = R - so in the inventory L1 also sent "next tab" (right, then back) and L2 moved left; the tester 2026-11-15.
+    // A release goes in the layout of its press - the same latch as d3_menu_shoulders, GitHub #33)
+    int k = sh_index(host);
+    if (k >= 0) {
+        int menu = d3_menu_open(), z = sh_latch[0][k];
+        if (down) menu = sh_menu_layout(0, k, menu);
+        else if (z) menu = z == 2;
+        if (menu) return 1ull << k_sh_menu[k];
+    }
+    uint64_t b = 0;
+    for (int i = 0; i < BIND_PAD_COUNT; i++)
+        if (g_bind_pad[i] == host) b |= 1ull << i;
+    if (host == SDL_GAMEPAD_BUTTON_BACK && d3_pad_view_is_minus(pad)) b |= 1ull << BIND_MINUS;
+    return b;
+}
+static void note_press(uint64_t down, uint64_t up) {
+    if (down) press_unseen |= down;
+    if (up) {
+        uint64_t u = atomic_fetch_and(&press_unseen, ~up) & up;
+        if (u) tap_buttons |= u;
+    }
+}
+
+// ------------------------------------------------------------------ Diablo III mouse (Controls > Mouse, off by default)
+// hle/d3_mouse.c has the rest; work\nsd3\mouse_integration.md. A mouse button's job is set when it is pressed: in the
+// game's menus (d3_menu_open) left = A, right = B, the side buttons (X1 / X2) = L / R (tabs); in play, with "Menus and
+// play", left held = walk toward the pointer, right held = A aimed at the pointer (fill_state -> d3_mouse_steer). The
+// wheel in the game's menus = d-pad up / down, one step per notch. A play button stops counting when a menu opens (an A
+// held on an NPC opens the talk window: it must not pick its first line) until it is pressed again; leaving the window
+// or opening our menu lets every mouse button go. Off: none of this runs (mouse events change nothing, as before).
+static _Atomic uint64_t mouse_pad;   // game buttons held by mouse buttons in the game's menus
+static _Atomic uint32_t mouse_play;  // play: bit 0 left held (walk), bit 1 right held (aimed A)
+static uint8_t mouse_role[8];        // per SDL mouse button, set at its press: 0 none, 1 menu button, 2 play (UI thread)
+static volatile float mouse_px, mouse_py;  // the pointer in window pixels (UI thread writes)
+static _Atomic uint32_t mouse_moves;       // counts pointer moves (the rings' hover: only after a move)
+static volatile int mouse_known;
+static bool mouse_on(void) { return game_is_d3() && g_settings.d3_mouse > 0; }
+bool input_mouse_get(float *px, float *py, uint32_t *moves) {  // (any thread)
+    if (!mouse_known) return false;
+    *px = mouse_px, *py = mouse_py;
+    if (moves) *moves = mouse_moves;
+    return true;
+}
+static float mouse_density(void) {
+    extern SDL_Window *ui_window(void);
+    SDL_Window *w = ui_window();
+    float d = w ? SDL_GetWindowPixelDensity(w) : 1.0f;
+    return d > 0 ? d : 1.0f;
+}
+static void mouse_note_pos(float x, float y) {  // (window points, as SDL's mouse events)
+    float d = mouse_density();
+    mouse_px = x * d, mouse_py = y * d, mouse_known = 1;
+}
+static uint64_t mouse_menu_bits(int button) {
+    switch (button) {
+    case SDL_BUTTON_LEFT: return 1ull << BTN_A;
+    case SDL_BUTTON_RIGHT: return 1ull << BTN_B;
+    case SDL_BUTTON_X1: return 1ull << BTN_L;
+    case SDL_BUTTON_X2: return 1ull << BTN_R;
+    default: return 0;
+    }
+}
+static void mouse_release_all(void) {  // (UI thread)
+    memset(mouse_role, 0, sizeof mouse_role);
+    uint64_t was = atomic_exchange(&mouse_pad, 0);
+    atomic_fetch_and(&press_unseen, ~was);
+    mouse_play = 0;
+}
+static void mouse_button(int button, bool down) {  // (UI thread)
+    if (button <= 0 || button >= (int)sizeof mouse_role) return;
+    int was = mouse_role[button];
+    uint64_t bits = mouse_menu_bits(button);
+    uint32_t play = button == SDL_BUTTON_LEFT ? 1 : button == SDL_BUTTON_RIGHT ? 2 : 0;
+    if (was == 1) { atomic_fetch_and(&mouse_pad, ~bits); if (!down) note_press(0, bits); }  // (a release; or a press
+    if (was == 2) atomic_fetch_and(&mouse_play, ~play);                                     //  whose release went elsewhere)
+    mouse_role[button] = 0;
+    if (!down) return;
+    if (d3_menu_open()) {
+        if (!bits) return;
+        mouse_role[button] = 1;
+        atomic_fetch_or(&mouse_pad, bits);
+        note_press(bits, 0);
+    } else if (g_settings.d3_mouse >= 2 && play) {
+        mouse_role[button] = 2;
+        atomic_fetch_or(&mouse_play, play);
+    }
+    if (getenv("D3_LOG_MOUSE"))
+        LOG("[mouse] button %d down: %s\n", button, mouse_role[button] == 1 ? "menu button" : mouse_role[button] == 2 ?
+            (play == 1 ? "walk" : "aimed A") : "nothing");
+}
+static void mouse_wheel(const SDL_MouseWheelEvent *w) {  // (UI thread) in the game's menus: d-pad up / down
+    static float acc;
+    float y = w->direction == SDL_MOUSEWHEEL_FLIPPED ? -w->y : w->y;
+    if (!d3_menu_open()) { acc = 0; return; }
+    acc += y;
+    uint64_t bit = 0;
+    if (acc >= 1) bit = 1ull << BTN_UP, acc -= 1;
+    else if (acc <= -1) bit = 1ull << BTN_DOWN, acc += 1;
+    if (acc > 1 || acc < -1) acc = 0;  // (a fast spin: one step per event, the rest dropped)
+    if (bit) note_press(bit, 0), note_press(0, bit);  // (a short press: the game's next polls see it)
+}
+
+// Forget held keys (the menu took focus); the gamepad is re-read on its next event.
+void input_reset(void) {
+    mouse_release_all();
+    press_unseen = 0, tap_buttons = 0;
+    rumble_clear();
+    memset(keys_down, 0, sizeof keys_down);
+    recompute_keyboard();
+    // (the controller as it is now: the menu took its button events, so pad_buttons was still from before the menu -
+    // Circle that closed it wasn't in it, so it wasn't held back from the game, and the next stick event's re-read
+    // handed it over: "exit to the title screen?" after leaving PC Settings; the tester 2026-11-15)
+    recompute_pad();
+}
+
+volatile int g_debug_frame_request;  // F9: dump the next frame's passes (build/pass_*.png) + draw log
+
+// Events a test pushes (LARECOMP_HOST_INPUT type: / sdlkey: / sdlpad: / mouse:) carry this device id: they go the whole way, menu first.
+#define TEST_DEVICE 0x7E57u
+static bool test_event(const SDL_Event *e) {
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: return e->key.which == TEST_DEVICE;
+    case SDL_EVENT_TEXT_INPUT: return e->text.windowID == TEST_DEVICE;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: return e->gbutton.which == TEST_DEVICE;
+    case SDL_EVENT_MOUSE_MOTION: return e->motion.which == TEST_DEVICE;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: return e->button.which == TEST_DEVICE;
+    case SDL_EVENT_MOUSE_WHEEL: return e->wheel.which == TEST_DEVICE;
+    default: return false;
+    }
+}
+
+// Scripted test runs ignore the user's own input (a key or stick touched while a test drives Link spoils it):
+// LARECOMP_NO_USER_INPUT=1, on by default whenever LARECOMP_INPUT / LARECOMP_DOORJUMP_TEST / LARECOMP_PLACE is set
+// (or LARECOMP_HOST_INPUT / LARECOMP_BIND_TEST; LARECOMP_NO_USER_INPUT=0 lets it through again).
+bool input_user_blocked(const SDL_Event *e) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("LARECOMP_NO_USER_INPUT");
+        on = v ? atoi(v) != 0 : (getenv("LARECOMP_INPUT") || getenv("LARECOMP_DOORJUMP_TEST") || getenv("LARECOMP_PLACE") ||
+                                 getenv("LARECOMP_HOST_INPUT") || getenv("LARECOMP_BIND_TEST"));
+        if (on) LOG("[input] scripted run: keyboard, mouse and controllers ignored\n");
+    }
+    if (!on) return false;
+    if (test_event(e)) return false;  // (LARECOMP_HOST_INPUT type: / sdlkey: / sdlpad: - the test's own presses)
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
+    case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_GAMEPAD_ADDED: case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: case SDL_EVENT_JOYSTICK_ADDED: case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN: case SDL_EVENT_JOYSTICK_BUTTON_UP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The mouse cursor during play: hidden as soon as a controller (a button, a stick or trigger past a small deadzone) or
+// a key is used, shown again only when the mouse moves (a few points, so a bumped desk doesn't count), clicks or
+// scrolls. Every window mode and platform: SDL hides it over our window only. Main thread (the event loops: the
+// game's ui_run and the start screen).
+static bool cursor_hidden;  // (the start screen keeps ImGui's backend from showing it again meanwhile)
+bool input_cursor_hidden(void) { return cursor_hidden; }
+void input_cursor_event(const SDL_Event *e) {
+    static float moved;  // (points the mouse moved since the cursor was hidden)
+    bool hide = false, show = false;
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN:  // (a modifier alone - Cmd / Alt for switching apps - isn't play)
+        hide = !e->key.repeat && !(e->key.scancode >= SDL_SCANCODE_LCTRL && e->key.scancode <= SDL_SCANCODE_RGUI);
+        // (Diablo III, Controls > Mouse = Menus and play: the keys go with the mouse - skills on 1-4 while it aims - so
+        // they leave the pointer shown)
+        if (game_is_d3() && g_settings.d3_mouse >= 2) hide = false;
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: hide = true; break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: hide = abs(e->gaxis.value) > 12000; break;  // (stick drift stays below)
+    case SDL_EVENT_MOUSE_MOTION:
+        moved += fabsf(e->motion.xrel) + fabsf(e->motion.yrel);
+        show = moved > 6;
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_WHEEL: show = true; break;
+    default: break;
+    }
+    if (hide && !cursor_hidden) {
+        SDL_HideCursor();
+        cursor_hidden = true, moved = 0;
+        LOG("[cursor] hidden (%s): SDL cursor visible=%d\n", e->type == SDL_EVENT_KEY_DOWN ? "key" : "controller",
+            SDL_CursorVisible());
+    } else if (show && cursor_hidden) {
+        SDL_ShowCursor();
+        cursor_hidden = false;
+        LOG("[cursor] shown (mouse %s): SDL cursor visible=%d\n",
+            e->type == SDL_EVENT_MOUSE_MOTION ? "moved" : e->type == SDL_EVENT_MOUSE_WHEEL ? "wheel" : "button",
+            SDL_CursorVisible());
+    }
+}
+
+// "Allow background inputs" (Controls tab, off by default): controllers keep working while the window isn't in front.
+// SDL drops controller events without keyboard focus unless this hint is set; it reads the hint live. (On macOS the
+// hint makes the system ask for Input Monitoring - reading HID input for a background app - so it was taken out as a
+// default there; the player opts in here.)
+SDL_JoystickID input_active_pad(void) { return pad ? SDL_GetGamepadID(pad) : 0; }
+void input_apply_background(void) {
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, g_settings.bg_input ? "1" : "0");
+}
+
+// A controller SDL has no mapping for (on macOS e.g. a generic Bluetooth HID pad, such as a phone app posing as one)
+// is only a joystick to SDL, and the game reads gamepads only. gamecontrollerdb.txt in the data root holds the
+// player's own mappings, in SDL's format (lines for other platforms are skipped, so SDL_GameControllerDB's file works
+// as is). Called right after SDL_Init: a pad already connected becomes a gamepad then (SDL sends GAMEPAD_ADDED).
+void input_load_user_mappings(void) {
+    if (!SDL_GetPathInfo("gamecontrollerdb.txt", NULL)) return;
+    int n = SDL_AddGamepadMappingsFromFile("gamecontrollerdb.txt");
+    if (n < 0) LOG("[input] gamecontrollerdb.txt: %s\n", SDL_GetError());
+    else LOG("[input] gamecontrollerdb.txt: %d controller mapping(s) added\n", n);
+}
+
+// Controller family for the button prompts (runtime/nvn/texpatch.c) and our menus' layout: 0 Nintendo / none, 1 Xbox
+// (and every other pad SDL labels like one: generic / third-party pads with A on the bottom), 2 PlayStation.
+// LARECOMP_PAD_TYPE=xbox|playstation|nintendo pretends one is attached (tests).
+// By SDL's own face-button labels for the type: the bottom button reads B on Nintendo pads, A on Xbox-style ones,
+// Cross on PlayStation ones.
+int input_family_of_type(int type) {
+    switch (SDL_GetGamepadButtonLabelForType((SDL_GamepadType)type, SDL_GAMEPAD_BUTTON_SOUTH)) {
+    case SDL_GAMEPAD_BUTTON_LABEL_B: return 0;
+    case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return 2;
+    default: return 1;
+    }
+}
+static _Atomic int pad_family;
+static void note_family(void) {
+    int f = pad ? input_family_of_type(SDL_GetGamepadType(pad)) : 0;
+    if (f != pad_family) LOG("[input] button prompts: %s controller\n", f == 1 ? "Xbox" : f == 2 ? "PlayStation" : "Nintendo");
+    pad_family = f;
+}
+int input_pad_family(void) {
+    static int env = -2;
+    if (env == -2) {
+        const char *e = getenv("LARECOMP_PAD_TYPE");
+        env = !e ? -1 : !strcmp(e, "xbox") ? 1 : !strcmp(e, "playstation") || !strcmp(e, "ps") ? 2 : 0;
+    }
+    return env >= 0 ? env : pad_family;
+}
+
+// Our menus' face buttons: the family whose button names they show, and (Confirm button = Controller convention, #172)
+// whose layout they use - Nintendo (0): the right button confirms, the bottom one goes back; Xbox / PlayStation
+// (1 / 2): the bottom one confirms, the right one goes back (runtime/ui/pad_nav.mm). "Button icons"
+// forced to a style wins (icons and menus agree); Auto: the controller `which` that pressed (0, or not a connected
+// gamepad - a test's pushed press: the game's controller / the first connected one, else Nintendo).
+// (Diablo III) its button pictures in Xbox style (A / B / X / Y, LB / RB / LT / RT) or PlayStation style: "Button icons"
+// when it is set to a style, else the controller in use. A player's report (2026-11-18): Xbox chosen, PlayStation
+// pictures still shown - only the connected controller was asked. (Nintendo: PlayStation, the port's default look.)
+// (Diablo III) "Button icons" = Nintendo: the game's own Switch button pictures, left as they are (GitHub #6: Nintendo
+// chosen, PlayStation pictures shown). Auto keeps PlayStation / Xbox by the controller.
+int d3_prompts_nintendo(void) { return g_settings.prompts == PROMPTS_NINTENDO; }
+int d3_prompts_xbox(void) {
+    switch (g_settings.prompts) {
+    case PROMPTS_XBOX: return 1;
+    case PROMPTS_PLAYSTATION: case PROMPTS_NINTENDO: return 0;
+    default: return input_pad_family() == 1;
+    }
+}
+
+// (Diablo III, GitHub #20) "Button icons" = Keyboard, or Auto while the keyboard is being played with: the prompts show
+// the keys bound to each button, as key caps (nvn/texpatch.c). Auto takes the keyboard on a press of a bound key and
+// gives it back to the controller on a button press or a stick pushed well over; with no controller at all, the keys.
+static _Atomic int kb_in_use;
+int d3_prompts_keyboard(void) {
+    if (g_settings.prompts == PROMPTS_KEYBOARD) return 1;
+    if (g_settings.prompts != PROMPTS_AUTO) return 0;
+    return kb_in_use || (!pad && !getenv("LARECOMP_PAD_TYPE"));
+}
+static void note_key_used(int sc) {
+    for (int i = 0; i < BIND_KEY_COUNT; i++)
+        if (g_bind_key[i] == sc) {
+            if (!kb_in_use) LOG("[input] button prompts: keyboard\n");
+            kb_in_use = 1;
+            return;
+        }
+}
+static void note_pad_used(void) {
+    if (kb_in_use) LOG("[input] button prompts: controller again\n");
+    kb_in_use = 0;
+}
+// The prompt atlas's look apart from the play / menus shoulder names (vulkan/textures.c draws it again when it
+// changes): 0 / 2 PlayStation / Xbox, 4 the game's own (Nintendo), keyboard 8 + the keys bound to the buttons it shows
+int d3_prompt_look(void) {
+    if (d3_prompts_nintendo()) return 4;
+    if (!d3_prompts_keyboard()) return 2 * d3_prompts_xbox();
+    static const int shown[] = {BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR,
+                                BIND_LEFT, BIND_UP, BIND_RIGHT, BIND_DOWN};
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < sizeof shown / sizeof *shown; i++) h = (h ^ (uint16_t)g_bind_key[shown[i]]) * 16777619u;
+    return 8 | (int)((h ^ h >> 16) & 0xffff) << 4;
+}
+
+int input_menu_family(SDL_JoystickID which) {
+    switch (g_settings.prompts) {
+    case PROMPTS_NINTENDO: return 0;
+    case PROMPTS_XBOX: return 1;
+    case PROMPTS_PLAYSTATION: return 2;
+    default: break;
+    }
+    if (getenv("LARECOMP_PAD_TYPE")) return input_pad_family();
+    if (which && SDL_IsGamepad(which)) return input_family_of_type(SDL_GetGamepadTypeForID(which));
+    return bind_label_family();
+}
+
+// The game reads one controller: the one the player is using (#455: a two-port adapter is two gamepads, and the
+// working controller may be in port 2). Every connected gamepad is open, so its events arrive; a button press on
+// another one makes it the game's, and so does a stick or trigger pushed well past drift while the game's own is at
+// rest (a noisy idle stick can't take it from a player who's playing). The light and rumble go with it.
+static bool pad_at_rest(void) {
+    int32_t lx = pad_lx, ly = pad_ly, rx = pad_rx, ry = pad_ry;
+    return !pad_buttons && abs(lx) < 8000 && abs(ly) < 8000 && abs(rx) < 8000 && abs(ry) < 8000;
+}
+static void use_pad(SDL_JoystickID id, const char *why) {
+    SDL_Gamepad *g = SDL_GetGamepadFromID(id);
+    if (!g || g == pad) return;
+    if (game_is_d3() && coop_slot_of(id)) {
+        if (pad) return;  // (a co-op player's controller stays theirs)
+        coop_remove(id);  // (player 1's controller left: this one takes over)
+    }
+    if (pad) {
+        led_restore("controller changed");
+        SDL_RumbleGamepad(pad, 0, 0, 0);
+        rumble_last_lo = rumble_last_hi = 0, rumble_warned = false;  // (the next poll starts it on the new one)
+    }
+    pad = g;
+    LOG("[input] gamepad: %s%s\n", SDL_GetGamepadName(pad), why);
+    note_family();
+    recompute_pad();
+}
+static void coop_signal(int slot) {
+    void *ev = coop_style_ev[slot];
+    if (!ev) return;
+    pthread_mutex_lock(&g_klock);
+    kernel_signal((KEvent *)ev);
+    pthread_mutex_unlock(&g_klock);
+}
+static void coop_recompute(int i) {
+    SDL_Gamepad *g = coop_pad[i];
+    if (!g) { coop_buttons[i] = 0; coop_lx[i] = coop_ly[i] = coop_rx[i] = coop_ry[i] = 0; return; }
+    uint32_t host = 0;
+    for (int k = 0; k < SDL_GAMEPAD_BUTTON_COUNT; k++)
+        if (SDL_GetGamepadButton(g, (SDL_GamepadButton)k)) host |= 1u << k;
+    if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
+    if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
+    uint64_t b = 0;
+    for (int k = 0; k < BIND_PAD_COUNT; k++)
+        if (g_bind_pad[k] >= 0 && g_bind_pad[k] < PADB_HOST_COUNT && (host >> g_bind_pad[k] & 1)) b |= 1ull << k;
+    coop_buttons[i] = d3_menu_shoulders(i, b, host) | d3_view_minus(g, host);
+    {   // (LARECOMP_LOG_COOP=1: each change of a co-op player's buttons)
+        static int log = -1;
+        static uint64_t last[4];
+        if (log < 0) log = getenv("LARECOMP_LOG_COOP") != NULL;
+        if (log && coop_buttons[i] != last[i]) { last[i] = coop_buttons[i]; LOG("[input] player %d buttons %#llx (host %#x)\n", i + 1, (unsigned long long)last[i], host); }
+    }
+    int32_t lx = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX), ly = -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY);
+    int32_t rx = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX), ry = -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY);
+    stick_shape(&lx, &ly), stick_shape(&rx, &ry);
+    coop_lx[i] = lx, coop_ly[i] = ly, coop_rx[i] = rx, coop_ry[i] = ry;
+}
+static void coop_assign(SDL_JoystickID id) {
+    if (!game_is_d3()) return;
+    SDL_Gamepad *g = SDL_GetGamepadFromID(id);
+    if (!g || g == pad || coop_slot_of(id)) return;
+    for (int i = 1; i < 4; i++)
+        if (!coop_pad[i]) {
+            coop_pad[i] = g;
+            LOG("[input] player %d: %s\n", i + 1, SDL_GetGamepadName(g));
+            SDL_SetGamepadPlayerIndex(g, i);  // (the controller's own player light, where it has one)
+            coop_recompute(i);
+            coop_signal(i);
+            return;
+        }
+}
+static void coop_remove(SDL_JoystickID id) {
+    int i = coop_slot_of(id);
+    if (!i) return;
+    LOG("[input] player %d left\n", i + 1);
+    coop_pad[i] = NULL;
+    coop_recompute(i);
+    coop_signal(i);
+}
+static SDL_JoystickID g_test_pad2;
+static void open_pad(SDL_JoystickID id) {
+    if (!SDL_GetGamepadFromID(id)) SDL_OpenGamepad(id);
+    if (g_test_pad2 && id == g_test_pad2) { coop_assign(id); return; }  // (test: always player 2)
+    if (!pad) use_pad(id, "");
+    else coop_assign(id);
+}
+
+void input_handle_event(const SDL_Event *e) {
+    static bool scanned;  // pads present at startup: their ADDED event may have gone to the start screen's loop
+    if (!scanned) {
+        scanned = true;
+        int n = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&n);
+        for (int i = 0; ids && i < n; i++) open_pad(ids[i]);
+        SDL_free(ids);
+    }
+    switch (e->type) {
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: {
+        if (e->type == SDL_EVENT_KEY_DOWN && e->key.scancode == SDL_SCANCODE_F9 && !e->key.repeat) g_debug_frame_request = 1;
+        if (e->key.scancode < SDL_SCANCODE_COUNT) keys_down[e->key.scancode] = e->type == SDL_EVENT_KEY_DOWN;
+        if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) note_key_used(e->key.scancode);
+        uint64_t before = key_buttons;
+        recompute_keyboard();
+        uint64_t now = key_buttons;
+        note_press(now & ~before, before & ~now);
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_ADDED:
+        open_pad(e->gdevice.which);
+        break;
+    case SDL_EVENT_GAMEPAD_REMOVED: {
+        coop_remove(e->gdevice.which);
+        SDL_Gamepad *g = SDL_GetGamepadFromID(e->gdevice.which);
+        if (g && g == pad) {
+            SDL_RumbleGamepad(pad, 0, 0, 0);
+            pad = NULL;
+            led_forget();  // (gone: it shows its own colour when it comes back)
+            rumble_clear(); rumble_last_lo = rumble_last_hi = 0; rumble_warned = false;
+        }
+        if (g) SDL_CloseGamepad(g);
+        if (!pad) {  // another one still connected takes over
+            int n = 0;
+            SDL_JoystickID *ids = SDL_GetGamepads(&n);
+            for (int i = 0; ids && i < n && !pad; i++)
+                if (ids[i] != e->gdevice.which) open_pad(ids[i]);
+            SDL_free(ids);
+            note_family();
+        }
+        recompute_pad();
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        if (game_is_d3() && coop_slot_of(e->gbutton.which)) { coop_recompute(coop_slot_of(e->gbutton.which)); break; }
+        if (e->gbutton.down && e->gbutton.which != TEST_DEVICE && !host_test) use_pad(e->gbutton.which, " (switched)");
+        if (pad && e->gbutton.which != TEST_DEVICE && e->gbutton.which != SDL_GetGamepadID(pad)) break;  // (another pad)
+        if (e->gbutton.down) note_pad_used();
+        if (!host_test || e->gbutton.which == TEST_DEVICE) {  // (the press as the event has it, before reading the pad)
+            uint64_t b = pad_bits(e->gbutton.button, e->gbutton.down);
+            note_press(e->gbutton.down ? b : 0, e->gbutton.down ? 0 : b);
+        }
+        recompute_pad();
+        break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        if (game_is_d3() && coop_slot_of(e->gaxis.which)) { coop_recompute(coop_slot_of(e->gaxis.which)); break; }
+        if (!host_test && abs(e->gaxis.value) > 24000 && pad_at_rest()) use_pad(e->gaxis.which, " (switched)");
+        if (pad && e->gaxis.which != SDL_GetGamepadID(pad)) break;  // (another pad's stick: not the game's)
+        if (abs(e->gaxis.value) > 24000 && !host_test) note_pad_used();
+        if ((e->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) &&
+            !host_test) {  // (the triggers as buttons: past half way)
+            static bool trig[2];
+            int t = e->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+            bool on = e->gaxis.value > 16000;
+            if (on != trig[t]) {
+                uint64_t b = pad_bits(PADB_LTRIGGER + t, on);
+                note_press(on ? b : 0, on ? 0 : b);
+                trig[t] = on;
+            }
+        }
+        recompute_pad();
+        break;
+    // (Diablo III, Controls > Mouse; Off: mouse events change nothing here, as before)
+    case SDL_EVENT_MOUSE_MOTION:
+        if (!mouse_on()) break;
+        mouse_note_pos(e->motion.x, e->motion.y);
+        mouse_moves++;
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (!mouse_on()) { if (mouse_known) mouse_release_all(), mouse_known = 0; break; }  // (turned off meanwhile)
+        mouse_note_pos(e->button.x, e->button.y);
+        mouse_button(e->button.button, e->button.down);
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (mouse_on()) mouse_wheel(&e->wheel);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (mouse_known) mouse_release_all();
+        break;
+    }
+}
+
+// Scripted input for testing: LARECOMP_INPUT="frame:BUTTON:frames,..." (BUTTON = A,B,X,Y,L,R,ZL,ZR,PLUS,
+// MINUS,LEFT,UP,RIGHT,DOWN, or STICK_UP/DOWN/LEFT/RIGHT, RSTICK_UP/DOWN/LEFT/RIGHT, STICK_<degrees>: full tilt at
+// that angle, 0 = right, 90 = up).
+static _Atomic uint64_t script_buttons;
+static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
+
+// Tests of the bindings, through them like a real player:
+// LARECOMP_HOST_INPUT="frame:key:<SDL key name>:frames,frame:pad:<button>:frames,..." holds a host key / controller
+//   button (names as in larecomp.ini's bind_* lines: "Z", "Keypad 0", "south", "ltrigger"...);
+//   "frame:lstick:<x>/<y>:frames" holds the controller's left stick there (raw SDL units, y up: a drifting stick).
+// "frame:type:<text>" types <text> as real key events (down, text, up per character), through the overlay menu / name
+//   entry first like a player's typing; "{Escape}" (any SDL key name) presses that key. No ',' or ':' in <text>.
+// "frame:sdlpad:<button>:frames" / "frame:sdlkey:<key>:frames" hold a controller button / key as real events (down
+//   at frame, up `frames` later): they reach menus and the on-screen keyboard first, as a player's would.
+// "frame:mouse:<dx>/<dy>" moves the mouse by that many points, "frame:mouse:click" clicks it (real events).
+//   (Controls > Mouse tests) "frame:mouse:at=<x>/<y>" moves it to that window point, "frame:mouse:to=<x>/<y>" to that
+//   point of the game's screen (1600 x 900 pixels, the picture's top left = 0/0); "frame:mouse:<b>down|<b>up|<b>click"
+//   and "frame:mouse:<b>hold:<frames>" press / let go / click / hold a button (<b> = l, r, m, x1, x2);
+//   "frame:mouse:wheelup|wheeldown" turns the wheel one notch.
+// "frame:shot:<name>" saves the window (game + menus) to build/<name>.png.
+// "frame:resize:<W>x<H>" resizes the window to W x H points (menu_apply_window_requests: the main thread).
+// LARECOMP_BIND_TEST="frame:pad|key:<input>:<host>,..." starts a rebind capture of <input> (bind_* name: a, zl,
+//   ls_up...) at that frame (the Controls tab shows it waiting) and presses <host> 90 frames later ("esc" cancels,
+//   "wait" lets it time out); "frame:reset:pad|key" resets to the defaults.
+static void push_key(SDL_Scancode sc, SDL_Keymod mod, bool down) {
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    e.key.which = TEST_DEVICE, e.key.scancode = sc, e.key.mod = mod, e.key.down = down;
+    e.key.key = SDL_GetKeyFromScancode(sc, mod, false);
+    SDL_PushEvent(&e);
+}
+uint32_t g_window_resize_request;  // (W << 16 | H: menu_apply_window_requests applies it)
+// "frame:coop:attach" plugs in a virtual second controller (an SDL virtual gamepad) that always goes to player 2, even
+// with no real controller as player 1; "frame:coop:<button>:frames" holds one of its buttons (names as sdlpad: south,
+// east, start...). For couch co-op tests (player 2 joining, its saves).
+static SDL_Joystick *g_test_pad2_js;  // (g_test_pad2: declared before open_pad)
+static void test_pad2(uint64_t frame, unsigned long start, unsigned long len, const char *arg) {
+    if (!strcmp(arg, "attach")) {
+        if (frame != start || g_test_pad2) return;
+        SDL_VirtualJoystickDesc d;
+        SDL_INIT_INTERFACE(&d);
+        d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        d.name = "Test controller 2";
+        g_test_pad2 = SDL_AttachVirtualJoystick(&d);
+        g_test_pad2_js = g_test_pad2 ? SDL_OpenJoystick(g_test_pad2) : NULL;
+        LOG("[input] test: virtual controller 2 %s\n", g_test_pad2_js ? "attached" : SDL_GetError());
+        if (g_test_pad2) open_pad(g_test_pad2);  // (its added event may not come through here)
+        return;
+    }
+    int b = bind_pad_from_name(arg);
+    if (!g_test_pad2_js || b < 0 || b >= SDL_GAMEPAD_BUTTON_COUNT || (frame != start && frame != start + len)) return;
+    SDL_SetJoystickVirtualButton(g_test_pad2_js, b, frame == start);
+}
+static void test_push(uint64_t frame, unsigned long start, unsigned long len, const char *dev, const char *arg) {
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    if (!strcmp(dev, "coop")) { test_pad2(frame, start, len, arg); return; }
+    if (!strcmp(dev, "resize")) {
+        unsigned w = 0, h = 0;
+        if (frame == start && sscanf(arg, "%ux%u", &w, &h) == 2 && w && h && w < 65536 && h < 65536) {
+            LOG("[input] test: window to %ux%u\n", w, h);
+            __atomic_store_n(&g_window_resize_request, w << 16 | h, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    if (!strcmp(dev, "shot")) {
+        extern char g_window_shot_request[256];  // runtime/hle/hookshot.c
+        if (frame == start) snprintf(g_window_shot_request, sizeof g_window_shot_request, "build/%s.png", arg);
+        return;
+    }
+    if (!strcmp(dev, "mouse")) {
+        // (the pointer the test moved: pushed events don't move SDL's own, so later steps go on from here)
+        static bool moved;
+        static float tx, ty;
+        if (!moved) SDL_GetMouseState(&tx, &ty);
+        static const char *const bnames[] = {"", "l", "m", "r", "x1", "x2"};
+        int button = 0;
+        size_t bl = 0;
+        for (int i = 1; i < 6; i++)
+            if (!strncmp(arg, bnames[i], strlen(bnames[i])) && strlen(bnames[i]) > bl &&
+                (!strcmp(arg + strlen(bnames[i]), "down") || !strcmp(arg + strlen(bnames[i]), "up") ||
+                 !strcmp(arg + strlen(bnames[i]), "click") || !strcmp(arg + strlen(bnames[i]), "hold")))
+                button = i, bl = strlen(bnames[i]);
+        if (!strcmp(arg, "click")) button = SDL_BUTTON_LEFT, bl = 0;  // ("click": the left button, as before)
+        if (button) {
+            const char *what = arg + bl;
+            bool hold = !strcmp(what, "hold");
+            bool at_start = frame == start, at_end = hold && frame == start + len;
+            if (!at_start && !at_end) return;
+            e.button.which = TEST_DEVICE, e.button.button = (Uint8)button, e.button.clicks = 1, e.button.x = tx, e.button.y = ty;
+            bool down = at_start && strcmp(what, "up") != 0, up = at_end || !strcmp(what, "up") || !strcmp(what, "click");
+            if (down) e.type = SDL_EVENT_MOUSE_BUTTON_DOWN, e.button.down = true, SDL_PushEvent(&e);
+            if (up) e.type = SDL_EVENT_MOUSE_BUTTON_UP, e.button.down = false, SDL_PushEvent(&e);
+            return;
+        }
+        if (frame != start) return;
+        if (!strcmp(arg, "wheelup") || !strcmp(arg, "wheeldown")) {
+            e.type = SDL_EVENT_MOUSE_WHEEL;
+            e.wheel.which = TEST_DEVICE, e.wheel.y = !strcmp(arg, "wheelup") ? 1.0f : -1.0f;
+            e.wheel.direction = SDL_MOUSEWHEEL_NORMAL, e.wheel.mouse_x = tx, e.wheel.mouse_y = ty;
+            SDL_PushEvent(&e);
+            return;
+        }
+        float nx = tx, ny = ty, ax, ay;
+        if (sscanf(arg, "at=%f/%f", &ax, &ay) == 2) nx = ax, ny = ay;  // window points
+        else if (sscanf(arg, "to=%f/%f", &ax, &ay) == 2) {               // the game's screen pixels (1600 x 900)
+            extern bool d3_mouse_window_point(float gx, float gy, float *px, float *py);
+            float px, py, d = mouse_density();
+            if (!d3_mouse_window_point(ax, ay, &px, &py)) { LOG("[input] test: mouse to=%s: no picture yet\n", arg); return; }
+            nx = px / d, ny = py / d;
+        } else if (sscanf(arg, "%f/%f", &ax, &ay) == 2) nx = tx + ax, ny = ty + ay;  // by that many points
+        else return;
+        e.type = SDL_EVENT_MOUSE_MOTION;
+        e.motion.which = TEST_DEVICE, e.motion.x = nx, e.motion.y = ny, e.motion.xrel = nx - tx, e.motion.yrel = ny - ty;
+        if (getenv("D3_LOG_MOUSE")) LOG("[input] test: mouse to (%.0f, %.0f) points\n", nx, ny);
+        tx = nx, ty = ny, moved = true;
+        SDL_PushEvent(&e);
+        return;
+    }
+    if (!strcmp(dev, "sdlkey")) {
+        if (frame == start || frame == start + len) push_key(SDL_GetScancodeFromName(arg), SDL_KMOD_NONE, frame == start);
+        return;
+    }
+    if (!strcmp(dev, "sdlpad")) {
+        int b = bind_pad_from_name(arg);
+        if (b < 0 || b >= SDL_GAMEPAD_BUTTON_COUNT || (frame != start && frame != start + len)) return;
+        e.type = frame == start ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+        e.gbutton.which = TEST_DEVICE, e.gbutton.button = (Uint8)b, e.gbutton.down = frame == start;
+        SDL_PushEvent(&e);
+        return;
+    }
+    if (frame != start) return;
+    LOG("[input] test: typing \"%s\"\n", arg);
+    static char ascii[128][2];  // (a text event keeps a pointer to its text: these live on)
+    for (const char *p = arg; *p; p++) {
+        if (*p == '{' && strchr(p, '}')) {  // a named key
+            char nm[32];
+            size_t n = (size_t)(strchr(p, '}') - p - 1);
+            snprintf(nm, sizeof nm, "%.*s", (int)(n < sizeof nm ? n : sizeof nm - 1), p + 1);
+            SDL_Scancode sc = SDL_GetScancodeFromName(nm);
+            push_key(sc, SDL_KMOD_NONE, true), push_key(sc, SDL_KMOD_NONE, false);
+            p += n + 1;
+            continue;
+        }
+        SDL_Keymod mod = SDL_KMOD_NONE;
+        SDL_Scancode sc = SDL_GetScancodeFromKey((SDL_Keycode)tolower((unsigned char)*p), &mod);
+        if (isupper((unsigned char)*p)) mod |= SDL_KMOD_LSHIFT;
+        push_key(sc, mod, true);
+        int c = *p & 0x7f;
+        ascii[c][0] = (char)c;
+        memset(&e, 0, sizeof e);
+        e.type = SDL_EVENT_TEXT_INPUT, e.text.windowID = TEST_DEVICE, e.text.text = ascii[c];
+        SDL_PushEvent(&e);
+        push_key(sc, mod, false);
+    }
+}
+
+static void host_test_frame(uint64_t frame) {
+    static const char *hspec, *bspec;
+    static int init;
+    if (!init) { init = 1; hspec = getenv("LARECOMP_HOST_INPUT"); bspec = getenv("LARECOMP_BIND_TEST"); host_test = hspec; }
+    static char *buf;  // (a copy to cut up; as long as the longest spec: a long scripted run is thousands of steps)
+    static size_t cap;
+    size_t need = 2048;
+    if (hspec && strlen(hspec) + 1 > need) need = strlen(hspec) + 1;
+    if (bspec && strlen(bspec) + 1 > need) need = strlen(bspec) + 1;
+    if (need > cap) { free(buf); buf = malloc(need); cap = need; }
+    if (hspec) {
+        uint8_t keys[SDL_SCANCODE_COUNT] = {0};
+        uint32_t padm = 0;
+        int32_t sx = 0, sy = 0;
+        snprintf(buf, cap, "%s", hspec);
+        char *save = NULL;
+        for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            unsigned long start = 0, len = 10;
+            char dev[8] = "", name[400] = "";
+            if (sscanf(tok, "%lu:%7[a-z]:%399[^:]:%lu", &start, dev, name, &len) < 3) continue;
+            if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot") ||
+                !strcmp(dev, "resize") || !strcmp(dev, "mouse") || !strcmp(dev, "coop")) {
+                test_push(frame, start, len, dev, name);
+                continue;
+            }
+            if (frame < start || frame >= start + len) continue;
+            if (!strcmp(dev, "key")) { SDL_Scancode sc = SDL_GetScancodeFromName(name); if (sc) keys[sc] = 1; }
+            else if (!strcmp(dev, "lstick")) sscanf(name, "%d/%d", &sx, &sy);
+            else { int h = bind_pad_from_name(name); if (h >= 0) padm |= 1u << h; }
+        }
+        bool kch = memcmp(keys, test_keys, sizeof keys) != 0, pch = padm != test_pad || sx != test_lx || sy != test_ly;
+        memcpy(test_keys, keys, sizeof keys);
+        test_pad = padm;
+        test_lx = sx, test_ly = sy;
+        if (kch) recompute_keyboard();
+        if (pch) recompute_pad();
+    }
+    if (bspec) {
+        snprintf(buf, cap, "%s", bspec);
+        char *save = NULL;
+        for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            unsigned long start = 0;
+            char dev[8] = "", in[16] = "", host[40] = "";
+            if (sscanf(tok, "%lu:%7[a-z]:%15[a-z_]:%39[^:]", &start, dev, in, host) < 3) continue;
+            if (!strcmp(dev, "reset")) { if (frame == start) bind_reset(!strcmp(in, "key") ? BIND_DEV_KEY : BIND_DEV_PAD); continue; }
+            int d = !strcmp(dev, "key") ? BIND_DEV_KEY : BIND_DEV_PAD;
+            if (frame == start) {
+                LOG("[input] test: capture %s %s\n", dev, in);
+                bind_capture_begin(d, bind_slot_from_name(in));
+            }
+            if (frame == start + 90 && strcmp(host, "wait")) {
+                SDL_Event e;
+                memset(&e, 0, sizeof e);
+                if (!strcmp(host, "esc") || d == BIND_DEV_KEY) {
+                    e.type = SDL_EVENT_KEY_DOWN;
+                    e.key.scancode = !strcmp(host, "esc") ? SDL_SCANCODE_ESCAPE : SDL_GetScancodeFromName(host);
+                } else {
+                    int h = bind_pad_from_name(host);
+                    if (h >= PADB_LTRIGGER) {
+                        e.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+                        e.gaxis.axis = h == PADB_LTRIGGER ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+                        e.gaxis.value = 32767;
+                    } else {
+                        e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+                        e.gbutton.button = (Uint8)h;
+                    }
+                }
+                bind_capture_event(&e);
+            }
+        }
+    }
+}
+
+static uint64_t g_pad_obj;
+volatile int g_inject_plus;  // frames to hold Plus for the game (movie.c: A/B skip the opening on rando seeds)
+RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; }  // (reboot: the controller object was guest memory)
+void input_frame(uint64_t frame) {
+    atomic_store(&rumble_frame_ms, SDL_GetTicks());
+    if (g_pad_obj && getenv("LARECOMP_DUMP_PAD") && frame % 600 == 0) {
+        const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
+        LOG("[pad] mgr %llx 4e0=%u 4e4=%u 4e8=%u 548=%#x 54c..=%02x %02x %02x 56c=%02x\n", g_pad_obj - 0x98,
+            *(uint32_t *)(m + 0x4e0), *(uint32_t *)(m + 0x4e4), *(uint32_t *)(m + 0x4e8), *(uint32_t *)(m + 0x548),
+            m[0x54c], m[0x54d], m[0x54e], m[0x56c]);
+        for (int i = 0; i < 9; i++) {
+            const uint8_t *o = m + 0x98 + 0x48 * i;
+            uint64_t player = *(uint64_t *)(m + 0x10 * i);
+            LOG("[pad]  ctl%d id %#x style %#x btn %#x conn %d %d | player %llx [8]=%u\n", i, *(uint32_t *)(o + 8),
+                *(uint32_t *)(o + 0xc), *(uint32_t *)(o + 0x14), o[0x44], o[0x45], player,
+                player ? *(uint32_t *)(uintptr_t)(player + 8) : 0);
+        }
+    }
+    extern void watch_arm(void);
+    watch_arm();
+    host_test_frame(frame);
+    static const char *const names[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS",
+                                        "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
+    {   // D3_TEST_P2_AT=<frame>: a scripted player 2 connects then; D3_TEST_P2="frame:BUTTON:frames,..." its buttons
+        static long p2_at = -2;
+        if (p2_at == -2) { const char *e = getenv("D3_TEST_P2_AT"); p2_at = e ? atol(e) : -1; }
+        if (p2_at >= 0 && (long)frame == p2_at && !coop_fake[1]) {
+            coop_fake[1] = true;
+            LOG("[input] test player 2 connected (frame %llu)\n", (unsigned long long)frame);
+            coop_signal(1);
+        }
+        const char *p2 = getenv("D3_TEST_P2");
+        if (coop_fake[1] && p2) {
+            uint64_t b2 = 0;
+            char buf2[1024];
+            snprintf(buf2, sizeof buf2, "%s", p2);
+            char *save = NULL;
+            for (char *tok = strtok_r(buf2, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+                unsigned long start = 0, len = 10;
+                char name[32] = "";
+                if (sscanf(tok, "%lu:%31[A-Z_0-9]:%lu", &start, name, &len) < 2) continue;
+                if (frame < start || frame >= start + len) continue;
+                for (int i = 0; i < 16; i++) if (!strcmp(name, names[i])) b2 |= 1ull << i;
+            }
+            if (b2 != coop_buttons[1]) LOG("[input] test player 2 buttons %#llx\n", (unsigned long long)b2);
+            coop_buttons[1] = b2;
+        }
+    }
+    const char *spec = getenv("LARECOMP_INPUT");
+    if (!spec) return;
+    uint64_t b = 0;
+    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    static char buf[16384];  // (long scripted sessions: the perf walk is ~4 KB)
+    snprintf(buf, sizeof buf, "%s", spec);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        unsigned long start = 0, len = 10;
+        char name[32] = "";
+        if (sscanf(tok, "%lu:%31[A-Z_0-9]:%lu", &start, name, &len) < 2) continue;
+        if (frame < start || frame >= start + len) continue;
+        if (!strcmp(name, "STICK_UP")) ly = 32767;
+        else if (!strcmp(name, "STICK_DOWN")) ly = -32767;
+        else if (!strcmp(name, "STICK_LEFT")) lx = -32767;
+        else if (!strcmp(name, "STICK_RIGHT")) lx = 32767;
+        else if (!strcmp(name, "RSTICK_UP")) ry = 32767;
+        else if (!strcmp(name, "RSTICK_DOWN")) ry = -32767;
+        else if (!strcmp(name, "RSTICK_LEFT")) rx = -32767;
+        else if (!strcmp(name, "RSTICK_RIGHT")) rx = 32767;
+        else if (!strncmp(name, "STICK_", 6) && name[6] >= '0' && name[6] <= '9') {
+            double r = atoi(name + 6) * 3.14159265358979 / 180;
+            lx = (int32_t)lround(cos(r) * 32767), ly = (int32_t)lround(sin(r) * 32767);
+        }
+        for (int i = 0; i < 16; i++) if (!strcmp(name, names[i])) b |= 1ull << i;
+    }
+    {  // test hooks steering the stick (runtime/hle/doorjump.c LARECOMP_DOORJUMP_TEST)
+        extern int32_t g_test_lx, g_test_ly;
+        extern uint64_t g_test_stick_until;
+        if (frame < g_test_stick_until) { lx = g_test_lx; ly = g_test_ly; }
+        extern uint64_t g_test_buttons, g_test_buttons_until;  // (LARECOMP_PLACE action script)
+        if (frame < g_test_buttons_until) b |= g_test_buttons;
+    }
+    script_buttons = b;
+    script_lx = lx;
+    script_ly = ly;
+    script_rx = rx;
+    script_ry = ry;
+}
+
+extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
+
+// Buttons held right now (keyboard, gamepad, test script), independent of whether the game polls (movies).
+uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_buttons | pad_buttons | mouse_pad) | script_buttons; }
+
+static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
+
+// Keyboard sticks that turn instead of jump (GitHub #20; Controls > "Smooth keyboard stick", on by default). The player
+// asked for yuzu's "Emulate analog with keyboard input", which this follows in behaviour (none of its code is used):
+// toward a neighbouring direction (a change of up to 54 degrees: a key added next to the one held, or one of two let
+// go) the stick turns at 5.5 radians (~315 degrees) a second, a bigger change jumps, and the angle is kept while no
+// key is held, so the next press turns from there. In the game's menus it turns slower (60 degrees a second,
+// D3_KEY_STICK_TURN=<deg/s>): the inventory's equipment slots and the skill choices sit in a ring picked by the
+// stick's angle, and four keys alone give eight angles. Hold S, add D, and let go of both keys when the slot lights
+// up (the game keeps it); at yuzu's speed the narrow boots slot was lit for a few hundredths of a second (hidden test
+// 2026-11-28). A menu press after half a second without keys points straight at its direction. The turn advances by
+// the time since the game's last read, at most 50 ms of it: a hitch (a hidden test had a 0.6 s one as the boots'
+// item loaded) moved it 23 degrees at once, onto the next slot.
+typedef struct { int keys; bool has; float ang, goal; uint64_t t, off, tp; } KeyStick;
+#define KS_APERTURE 0.9424778f  // (54 degrees)
+static float ks_wrap(float d) {
+    while (d > 3.14159265f) d -= 6.28318531f;
+    while (d < -3.14159265f) d += 6.28318531f;
+    return d;
+}
+static void key_stick(KeyStick *k, int keys, bool menu, float menu_speed, int32_t *ox, int32_t *oy) {
+    int dx = (keys >> 3 & 1) - (keys >> 2 & 1), dy = (keys & 1) - (keys >> 1 & 1);  // (keys: up, down, left, right)
+    if (!g_settings.key_stick_smooth || !game_is_d3()) {  // (as before: eight directions, diagonals at full tilt)
+        k->keys = keys, k->has = false;
+        *ox = dx * 32767, *oy = dy * 32767;
+        return;
+    }
+    float speed = menu ? menu_speed : 5.5f;
+    uint64_t now = SDL_GetTicksNS();
+    double dt = k->tp ? (now - k->tp) / 1e9 : 0;
+    k->tp = now;
+    if (k->has) {  // the turn toward the goal: within the aperture at `speed`, a bigger change at once
+        float d = ks_wrap(k->goal - k->ang), step = speed * (float)(dt > 0.05 ? 0.05 : dt);
+        k->ang = fabsf(d) > KS_APERTURE || fabsf(d) <= step ? k->goal : k->ang + (d > 0 ? step : -step);
+    }
+    if (keys != k->keys) {
+        if (dx || dy) {
+            float goal = atan2f((float)dy, (float)dx);
+            bool fresh = !k->has || (!k->keys && menu && now - k->off > 500000000ull);
+            // (two keys pressed together - within 10 ms, as yuzu - give the diagonal at once; a change bigger than the
+            // aperture jumps right here: left to the turn above, this read still gave the old angle - up then right
+            // read as one more up, in menus a second step the wrong way (GitHub #22, ovechkin61))
+            if (fresh || now - k->t < 10000000ull || fabsf(ks_wrap(goal - k->ang)) > KS_APERTURE) k->ang = goal;
+            k->goal = goal, k->has = true;
+        }
+        if (!keys) k->off = now;
+        if (getenv("D3_LOG_KEY_STICK"))
+            LOG("[keystick] keys %x -> %x after %.1f ms: angle %.1f, goal %.1f\n", k->keys, keys, (now - k->t) / 1e6,
+                k->ang * 57.29578f, k->goal * 57.29578f);
+        k->t = now, k->keys = keys;
+    }
+    if (!dx && !dy) { *ox = *oy = 0; return; }  // (no key, or opposite keys only)
+    *ox = (int32_t)lroundf(cosf(k->ang) * 32767), *oy = (int32_t)lroundf(sinf(k->ang) * 32767);
+}
+// The inventory's equipment wheels with the keyboard (GitHub #31, Controls > "Keyboard steps through equipment wheel"):
+// in the hero tab and the follower tab Right = the next slot clockwise, Left = counterclockwise, Up / Down = the slot
+// across. Both tabs are screens of one base class (main+0x1f6990) whose ring object sits at screen+0xd0: +0x00 the
+// slot list (16-byte entries: float angle from the ring's centre, 0 = right, counterclockwise, then the slot's UI
+// handle; sorted by angle, so index - 1 = clockwise), +0x08 the count, +0x28 the selected index, +0x2c 1 while the
+// ring has the focus (0 while a slot's item list is open), +0x30 bit 0 = follows the stick. The game picks the slot
+// nearest the stick's angle while the stick is past 90 % tilt (Ring::Update main+0x389d40). A step pushes the left
+// stick at exactly the target slot's stored angle until the game has selected it (at most 8 frames), then lets go:
+// the game's own code turns the cursor, plays the sound and shows that slot's item, as for a controller. Screens:
+// [main+0x186dbe8] hero tab, [main+0x17e6308] follower tab; [screen+0x18] != 0 while it is open.
+// work\i31_kbd_wheel\proposal.md has the details.
+static bool d3_guest_ptr(uint64_t p) {
+    return !(p & 7) && ((p >= ALIAS_BASE && p < ALIAS_BASE + ALIAS_SIZE) || (p >= HEAP_BASE && p < HEAP_BASE + HEAP_MAX));
+}
+// The other inventory-style screens (GitHub #60: merchant 0x186dc38, Mystic 0x17e6218, blacksmith 0x187ac70, stash
+// 0x187c068; the jeweler 0x187c060 has no wheel) are screens of the same base class with the same ring at +0xd0 (their
+// pointers: the inventory input dispatcher main+0x1f6810's list); a screen counts only while it is open and its ring
+// is set up, has the focus and follows the stick, as for the hero tab (an open item list turns the focus off, so the
+// keys scroll it as before). D3_LOG_KEY_WHEEL=1 also logs each screen's state as it changes (laptop runs i60_*).
+static const uint32_t k_wheel_screens[] = {0x186dbe8, 0x17e6308, 0x186dc38, 0x17e55e8, 0x17e5c70,
+                                           0x17e5d90, 0x17e6218, 0x187ac70, 0x187c060, 0x187c068};
+static const char *const k_wheel_names[] = {"hero tab", "follower tab", "merchant", "screen 17e55e8", "screen 17e5c70",
+                                            "screen 17e5d90", "Mystic", "blacksmith", "jeweler (no wheel)", "stash"};
+enum { WHEEL_SCREENS = sizeof k_wheel_screens / sizeof k_wheel_screens[0] };
+static uint64_t d3_wheel_ring(int *which) {
+    extern Module g_modules[4];
+    extern int g_nmodules;
+    if (!game_is_d3() || g_nmodules < 1 || g_modules[0].size <= 0x187c070) return 0;
+    static int log_on = -1;
+    if (log_on < 0) log_on = getenv("D3_LOG_KEY_WHEEL") != NULL;
+    uint64_t found = 0;
+    char st[WHEEL_SCREENS * 24];
+    int o = 0;
+    for (int i = 0; i < WHEEL_SCREENS; i++) {
+        uint64_t s = *(volatile uint64_t *)(uintptr_t)(g_modules[0].base + k_wheel_screens[i]);
+        bool open = d3_guest_ptr(s) && *(volatile uint32_t *)(uintptr_t)(s + 0x18);
+        if (!open) continue;
+        uint64_t ring = s + 0xd0, list = *(volatile uint64_t *)(uintptr_t)ring, n = *(volatile uint64_t *)(uintptr_t)(ring + 8);
+        uint32_t focus = *(volatile uint32_t *)(uintptr_t)(ring + 0x2c);
+        uint8_t stick = *(volatile uint8_t *)(uintptr_t)(ring + 0x30);
+        if (log_on && o < (int)sizeof st - 24)
+            o += snprintf(st + o, sizeof st - o, " %d:n%u/f%u/s%u", i, (unsigned)(n < 99 ? n : 99), focus, stick & 1);
+        if (found || focus != 1 || !(stick & 1) || n < 2 || n > 32 || !d3_guest_ptr(list)) continue;
+        if (which) *which = i;
+        found = ring;
+    }
+    if (log_on) {
+        static char last[sizeof st];
+        st[o] = 0;
+        if (strcmp(st, last)) {
+            extern uint64_t renderer_present_count(void);
+            LOG("[keywheel] frame %llu: open screens:%s\n", (unsigned long long)renderer_present_count(), o ? st : " none");
+            memcpy(last, st, sizeof last);
+        }
+    }
+    return found;
+}
+static float wheel_angle(uint64_t ring, int i) {
+    return *(volatile float *)(uintptr_t)(*(volatile uint64_t *)(uintptr_t)ring + (uint64_t)i * 16);
+}
+static int wheel_nearest(uint64_t ring, int n, float a) {
+    int best = 0;
+    float bd = 99;
+    for (int i = 0; i < n; i++) {
+        float d = fabsf(ks_wrap(wheel_angle(ring, i) - a));
+        if (d < bd) bd = d, best = i;
+    }
+    return best;
+}
+// Replaces the left key stick's output while a wheel has the focus; false: no wheel (the key stick as before).
+static bool d3_wheel_keys(int l, int32_t *lx, int32_t *ly) {
+    static int log_on = -1;
+    if (log_on < 0) log_on = getenv("D3_LOG_KEY_WHEEL") != NULL;
+    static int prev_keys, target = -1, fail_sel = -2, fail_from = -1, last_which = -1, pending;
+    static uint64_t push_start, gap_until, next_repeat;
+    static int64_t last_n;
+    extern uint64_t renderer_present_count(void);
+    uint64_t f = renderer_present_count(), now = SDL_GetTicksNS();
+    int which = -1;
+    uint64_t ring = g_settings.key_wheel_steps ? d3_wheel_ring(&which) : 0;
+    if (log_on && which != last_which) LOG("[keywheel] frame %llu: wheel %s\n", (unsigned long long)f,
+                                           which >= 0 && which < WHEEL_SCREENS ? k_wheel_names[which] : "off");
+    if (log_on && ring && (which != last_which || (int64_t)*(volatile uint64_t *)(uintptr_t)(ring + 8) != last_n)) {
+        int n = (int)*(volatile uint64_t *)(uintptr_t)(ring + 8);
+        char buf[512];
+        int o = 0;
+        for (int i = 0; i < n && o < (int)sizeof buf - 16; i++) o += snprintf(buf + o, sizeof buf - o, " %.1f", wheel_angle(ring, i) * 57.29578f);
+        LOG("[keywheel] %d slots, selected %d, angles:%s\n", n, *(volatile int32_t *)(uintptr_t)(ring + 0x28), buf);
+    }
+    last_which = which;
+    if (!ring) { prev_keys = l, target = -1, pending = 0; return false; }
+    int n = (int)*(volatile uint64_t *)(uintptr_t)(ring + 8), sel = *(volatile int32_t *)(uintptr_t)(ring + 0x28);
+    static int last_sel = -2;
+    if (log_on && sel != last_sel) LOG("[keywheel] frame %llu: selected %d\n", (unsigned long long)f, sel);
+    last_sel = sel;
+    if (n != last_n) target = -1, fail_sel = -2, last_n = n;  // (the slot list was rebuilt)
+    *lx = *ly = 0;
+    // a controller's stick away from rest always wins (no push mixed into it)
+    if ((int64_t)pad_lx * pad_lx + (int64_t)pad_ly * pad_ly > 8000ll * 8000) { prev_keys = l, target = -1; return true; }
+    if (target >= 0) {  // a push under way: until the game has selected the target, at most 8 frames
+        bool done = sel == target;
+        if (done || f - push_start >= 8 || target >= n) {
+            if (log_on) LOG("[keywheel] frame %llu: push to %d %s (selected %d)\n", (unsigned long long)f, target,
+                            done ? "done" : "gave up", sel);
+            if (!done) fail_sel = sel, fail_from = target;  // (the next step goes on from the slot it could not take)
+            target = -1, gap_until = f + 2;  // (then the stick rests at least 2 frames: the next push is a new move)
+        } else {
+            float a = wheel_angle(ring, target);
+            *lx = (int32_t)lroundf(cosf(a) * 32767), *ly = (int32_t)lroundf(sinf(a) * 32767);
+        }
+    }
+    // the step a key asks for: a new press, or every 180 ms after the first 400 ms while held
+    int pressed = l & ~prev_keys, step = 0;
+    if (pressed) next_repeat = now + 400000000ull;
+    else if (l && now >= next_repeat) pressed = l, next_repeat = now + 180000000ull;
+    prev_keys = l;
+    if (pressed & 8) step = 8; else if (pressed & 4) step = 4; else if (pressed & 3) step = pressed & 3;
+    if (step) pending = step;
+    if (pending && target < 0 && f >= gap_until) {
+        int from = sel == fail_sel && fail_from >= 0 && fail_from < n ? fail_from : sel, t;
+        if (from < 0 || from >= n)  // (nothing selected yet: the slot nearest the key's own direction)
+            t = wheel_nearest(ring, n, pending == 8 ? 0 : pending == 4 ? 3.14159265f : pending == 1 ? 1.5707963f : -1.5707963f);
+        else if (pending == 8) t = (from - 1 + n) % n;  // Right: clockwise
+        else if (pending == 4) t = (from + 1) % n;      // Left: counterclockwise
+        else t = wheel_nearest(ring, n, wheel_angle(ring, from) + 3.14159265f);  // Up / Down: across
+        if (log_on) LOG("[keywheel] frame %llu: key %x, %d slots, selected %d -> %d (%.1f deg)\n", (unsigned long long)f,
+                        pending, n, sel, t, wheel_angle(ring, t) * 57.29578f);
+        pending = 0, fail_sel = -2;
+        if (t != sel) {
+            target = t, push_start = f;
+            float a = wheel_angle(ring, t);
+            *lx = (int32_t)lroundf(cosf(a) * 32767), *ly = (int32_t)lroundf(sinf(a) * 32767);
+        }
+    }
+    return true;
+}
+
+static void key_sticks(int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    static KeyStick ks[2];
+    static float menu_speed = -1;
+    if (menu_speed < 0) {
+        const char *e = getenv("D3_KEY_STICK_TURN");
+        menu_speed = (e ? (float)atof(e) : 60.0f) * 3.14159265f / 180;
+        if (menu_speed <= 0) menu_speed = 5.5f;  // (0: yuzu's speed in menus too)
+    }
+    bool menu = game_is_d3() && d3_menu_open();
+    int l = held_key(g_bind_key[BIND_LS_UP]) | held_key(g_bind_key[BIND_LS_DOWN]) << 1 |
+            held_key(g_bind_key[BIND_LS_LEFT]) << 2 | held_key(g_bind_key[BIND_LS_RIGHT]) << 3;
+    int r = held_key(g_bind_key[BIND_RS_UP]) | held_key(g_bind_key[BIND_RS_DOWN]) << 1 |
+            held_key(g_bind_key[BIND_RS_LEFT]) << 2 | held_key(g_bind_key[BIND_RS_RIGHT]) << 3;
+    key_stick(&ks[0], l, menu, menu_speed, lx, ly);
+    key_stick(&ks[1], r, menu, menu_speed, rx, ry);
+    int32_t wx, wy;  // (the inventory's equipment wheels: the left stick keys step slot by slot - GitHub #31)
+    if (game_is_d3() && d3_wheel_keys(l, &wx, &wy)) *lx = wx, *ly = wy;
+    static int dbg = -1;  // D3_LOG_KEY_STICK=1: the left key stick's output as it changes (frame, keys, x, y, degrees)
+    static int32_t lastx, lasty;
+    if (dbg < 0) dbg = getenv("D3_LOG_KEY_STICK") != NULL;
+    if (dbg && (*lx != lastx || *ly != lasty)) {
+        extern uint64_t renderer_present_count(void);
+        LOG("[keystick] frame %llu keys %x x %d y %d (%.1f deg)%s\n", (unsigned long long)renderer_present_count(), l, *lx,
+            *ly, atan2((double)*ly, (double)*lx) * 180 / 3.14159265, menu ? " menu" : "");
+        lastx = *lx, lasty = *ly;
+    }
+}
+
+// NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
+// {int64 sampling, u64 buttons, AnalogStick L {x,y}, AnalogStick R {x,y}, u32 attributes}
+static void fill_state(Cpu *c) {
+    uint8_t *s = (uint8_t *)(uintptr_t)c->x[0];
+    uint32_t id = *(uint32_t *)(uintptr_t)c->x[1];
+    memset(s, 0, 0x28);
+    *(int64_t *)s = ++sampling;
+    static int nlog;
+    if (nlog < 6 && (sampling % 600) == 1) { nlog++; LOG("[input] GetNpadState id %#x lr %llx\n", id, c->x[30]); }
+    {   // D3_LOG_PADS=1: which player ids the game reads, from where (co-op bring-up), every ~2000 reads
+        static int on = -1;
+        static uint64_t n[5], lr[5];
+        if (on < 0) on = getenv("D3_LOG_PADS") != NULL;
+        if (on) {
+            int k = id < 4 ? (int)id : 4;
+            n[k]++;
+            lr[k] = c->x[30];
+            if ((sampling % 2000) == 0)
+                LOG("[pads] reads id0 %llu id1 %llu id2 %llu id3 %llu other %llu (last lr %llx %llx)\n", n[0], n[1], n[2], n[3], n[4],
+                    (unsigned long long)lr[0], (unsigned long long)lr[1]);
+        }
+    }
+    if (id >= 1 && id <= 3 && game_is_d3()) {  // couch co-op: players 2-4
+        if (!coop_pad[id] && !coop_fake[id]) return;
+        *(uint64_t *)(s + 8) = coop_buttons[id];
+        *(int32_t *)(s + 16) = coop_lx[id];
+        *(int32_t *)(s + 20) = coop_ly[id];
+        *(int32_t *)(s + 24) = coop_rx[id];
+        *(int32_t *)(s + 28) = coop_ry[id];
+        *(uint32_t *)(s + 32) = 1;  // IsConnected
+        return;
+    }
+    if (id != 0) return;  // docked: only player 1 (FullKey); Handheld stays disconnected
+    if (game_is_d3()) goto d3_skip_ticks;  // (Link's Awakening's per-frame features below)
+    extern void warp_game_tick(Cpu *c);
+    warp_game_tick(c);  // game main thread, once per frame: apply a queued warp
+    { extern void give_item_tick(Cpu *c, uint64_t frame); extern uint64_t renderer_present_count(void);
+      give_item_tick(c, renderer_present_count());
+      extern void chamber_game_tick(Cpu *c, uint64_t frame);
+      chamber_game_tick(c, renderer_present_count());
+      extern void digs_game_tick(Cpu *c, uint64_t frame);
+      digs_game_tick(c, renderer_present_count());
+      extern void pot_bush_game_tick(Cpu *c, uint64_t frame);
+      pot_bush_game_tick(c, renderer_present_count());
+      extern void shell_spots_tick(Cpu *c, uint64_t frame);
+      shell_spots_tick(c, renderer_present_count());
+      extern void qol_tick(void);
+      qol_tick();
+      extern void run_timer_tick(void);
+      run_timer_tick();  // (run timer / LiveSplit: runtime/hle/run_timer.c)
+      extern void pets_game_tick(Cpu *c);
+      pets_game_tick(c); }
+    extern uint64_t g_watch_lo, g_watch_hi;
+    if (id == 0 && !g_pad_obj) g_pad_obj = c->x[1] - 8;
+    if (id == 0 && !g_watch_lo && getenv("LARECOMP_WATCH_PAD")) {
+        unsigned lo = 0x98 + 0x10, hi = 0x98 + 0x48;  // offsets from the controller manager
+        sscanf(getenv("LARECOMP_WATCH_PAD"), "%x,%x", &lo, &hi);
+        g_watch_lo = c->x[1] - 8 - 0x98 + lo;
+        g_watch_hi = c->x[1] - 8 - 0x98 + hi;
+        LOG("[input] watching controller object %llx\n", c->x[1] - 8);
+    }
+d3_skip_ticks:;
+    if (game_is_d3()) { extern void d3_ui_sound_run(Cpu *c); d3_ui_sound_run(c); }  // (our menu's clicks: d3_menu.c)
+    if (game_is_d3()) { extern void d3_mods_pump(Cpu *c); d3_mods_pump(c); }  // (offline seasons / buffs: d3_mods.c)
+    if (game_is_d3()) { extern void d3_music_tick(Cpu *c); d3_music_tick(c); }  // (Music volume: d3_volume.c)
+    bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
+    uint64_t held = key_buttons | pad_buttons | mouse_pad;
+    atomic_fetch_and(&press_unseen, ~held);  // (the game sees these now)
+    static uint64_t tap, tap_frame;  // (pressed and released since the last poll: held for the rest of this frame)
+    {
+        extern uint64_t renderer_present_count(void);
+        uint64_t t = atomic_exchange(&tap_buttons, 0), f = renderer_present_count();
+        if (t) {
+            tap |= t, tap_frame = f;
+            if (getenv("LARECOMP_INPUT")) LOG("[input] short press %#llx\n", (unsigned long long)t);
+        } else if (f > tap_frame) tap = 0;
+    }
+    // (the tester 2026-11-15: Circle closing our menu also went to the game - "go back to the title screen?". The press that
+    // closes the menu is still held for a few frames after it: every button held while the menu had the controls stays
+    // hidden from the game until it is let go.)
+    static uint64_t after_menu;
+    if (menu) after_menu = ~0ull;
+    else after_menu &= held;
+    uint64_t b = menu ? script_buttons : (held & ~after_menu) | (tap & ~after_menu) | script_buttons;
+    {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
+        extern uint64_t renderer_present_count(void);
+        static uint64_t until;
+        if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
+        if (renderer_present_count() < until) b |= 1ull << BTN_PLUS;
+    }
+    int32_t klx, kly, krx, kry;
+    key_sticks(&klx, &kly, &krx, &kry);
+    int32_t lx = clamp_axis((menu ? 0 : klx + pad_lx) + script_lx), ly = clamp_axis((menu ? 0 : kly + pad_ly) + script_ly);
+    int32_t rx = clamp_axis((menu ? 0 : krx + pad_rx) + script_rx), ry = clamp_axis((menu ? 0 : kry + pad_ry) + script_ry);
+    if (game_is_d3()) {  // Controls > Mouse = Menus and play: player 1's stick toward the pointer (hle/d3_mouse.c)
+        extern bool d3_mouse_steer(Cpu *c, uint32_t play, int32_t *lx, int32_t *ly);
+        uint32_t play = g_settings.d3_mouse >= 2 ? (uint32_t)mouse_play : 0;
+        if (play && (menu || d3_menu_open())) {  // (a menu opened: the button waits for its next press)
+            atomic_fetch_and(&mouse_play, ~play);
+            play = 0;
+        }
+        int32_t mx, my;
+        if (d3_mouse_steer(c, play, &mx, &my)) lx = mx, ly = my;
+        if (play & 2) b |= 1ull << BTN_A;
+    }
+    extern bool mirror_input(void);  // mirror mode, the world on screen (runtime/hle/mirror.c): left and right swap
+    bool mirrored = !menu && mirror_input();
+    if (mirrored) {
+        lx = -lx;
+        uint64_t l = (b >> BTN_LEFT) & 1, r = (b >> BTN_RIGHT) & 1;
+        b = (b & ~((1ull << BTN_LEFT) | (1ull << BTN_RIGHT))) | (l << BTN_RIGHT) | (r << BTN_LEFT);
+    }
+    // d-pad / arrow keys walk (setting) while the stick is at rest. "At rest" has a dead zone: a controller's stick
+    // never reads exactly 0 (a DualSense rests at a few hundred), which used to turn the d-pad off altogether.
+    if (!menu && g_settings.dpad_move && (int64_t)lx * lx + (int64_t)ly * ly < 8000ll * 8000) {
+        uint64_t d = key_buttons | pad_buttons | script_buttons;
+        int dx = (int)((d >> BTN_RIGHT) & 1) - (int)((d >> BTN_LEFT) & 1);
+        if (mirrored) dx = -dx;
+        int dy = (int)((d >> BTN_UP) & 1) - (int)((d >> BTN_DOWN) & 1);
+        int32_t m = dx && dy ? 23170 : 32767;  // diagonals: same speed (32767 / sqrt 2)
+        if (dx || dy) lx = dx * m, ly = dy * m;
+    }
+    {   // door jumps stop Link for a moment before moving him (runtime/hle/doorjump.c): stick + d-pad released
+        extern int32_t g_stick_lx, g_stick_ly;  // (what the player holds, before that: doorjump.c reads it)
+        g_stick_lx = lx, g_stick_ly = ly;
+        extern uint64_t g_stick_freeze_until;
+        extern uint64_t renderer_present_count(void);
+        if (renderer_present_count() < g_stick_freeze_until) {
+            lx = ly = 0;
+            b &= ~(0xfull << 12);
+        }
+    }
+    // stick directions also appear as buttons (bits 16-23)
+    if (lx < -16000) b |= 1ull << 16;
+    if (ly > 16000) b |= 1ull << 17;
+    if (lx > 16000) b |= 1ull << 18;
+    if (ly < -16000) b |= 1ull << 19;
+    if (rx < -16000) b |= 1ull << 20;
+    if (ry > 16000) b |= 1ull << 21;
+    if (rx > 16000) b |= 1ull << 22;
+    if (ry < -16000) b |= 1ull << 23;
+    {   // the pause menu's companion slot (runtime/hle/pets.c) takes the d-pad / sticks / A while the cursor is on it
+        extern uint64_t pets_menu_input(uint64_t b, int32_t st[4]);
+        int32_t st[4] = {lx, ly, rx, ry};
+        b = pets_menu_input(b, st);
+        // the check tracker drives the Map page in randomizer seeds (runtime/ui/tracker_overlay.mm): its cursor takes
+        // the d-pad / left stick / A / Y (and B while one of its panels is open)
+        extern uint64_t tracker_map_input(uint64_t b, int32_t st[4]);
+        b = tracker_map_input(b, st);
+        lx = st[0], ly = st[1], rx = st[2], ry = st[3];
+    }
+    *(uint64_t *)(s + 8) = b;
+    static uint64_t last_b;
+    if (b != last_b && getenv("LARECOMP_INPUT")) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
+    last_b = b;
+    *(int32_t *)(s + 16) = lx;
+    *(int32_t *)(s + 20) = ly;
+    { extern void input_note_rstick(int32_t ry); input_note_rstick(ry); }
+    *(int32_t *)(s + 24) = rx;
+    *(int32_t *)(s + 28) = ry;
+    *(uint32_t *)(s + 32) = 1;  // IsConnected
+}
+
+HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", hid_state_fullkey) { fill_state(c); }
+HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", hid_state_dual) { fill_state(c); }
+HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", hid_state_left) { fill_state(c); }
+HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", hid_state_handheld) { fill_state(c); }
+HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", hid_state_right) { fill_state(c); }
+
+// FullKey for player 1 only (we report docked mode, where Handheld is unavailable)
+// GetNpadStates(State *out, int count, const NpadIdType &id) -> int: Diablo III reads the newest states this way
+// (Link's Awakening used GetNpadState). The newest state goes in out[0]; one is enough for the game.
+static void fill_states(Cpu *c) {
+    { extern void d3_text_start(void); d3_text_start(); }  // (runtime/hle/d3_text.c: once the game runs)
+    int count = (int)c->x[1];
+    if (count <= 0) { c->x[0] = 0; return; }
+    c->x[1] = c->x[2];
+    fill_state(c);
+    c->x[0] = 1;
+}
+HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", hid_states_fullkey) { fill_states(c); }
+HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj", hid_states_dual) { fill_states(c); }
+HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", hid_states_left) { fill_states(c); }
+HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", hid_states_handheld) { fill_states(c); }
+HLE_FUNC("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", hid_states_right) { fill_states(c); }
+
+HLE_FUNC("_ZN2nn3hid15GetNpadStyleSetERKj", hid_style_set) {
+    uint32_t id = *(uint32_t *)(uintptr_t)c->x[0];
+    static int nlog;
+    if (nlog++ < 4) LOG("[input] GetNpadStyleSet id %#x\n", id);
+    c->x[0] = id == 0 ? 1 : (id < 4 && game_is_d3() && (coop_pad[id] || coop_fake[id])) ? 1 : 0;  // docked: no handheld controller
+}
+
+// BindNpadStyleSetUpdateEvent(id, SystemEventType*, clear mode): signaled once so the game sees a
+// controller connected.
+#include "../kernel.h"
+HLE_FUNC("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE", hid_bind_style_event) {
+    uint32_t w, r;
+    uint32_t bind_id = *(uint32_t *)(uintptr_t)c->x[0];
+    KEvent *ev = kernel_create_event_pair(&w, &r);
+    if (bind_id < 4) coop_style_ev[bind_id] = ev;  // (signalled again when that player's controller comes or goes)
+    pthread_mutex_lock(&g_klock);
+    kernel_signal(ev);
+    pthread_mutex_unlock(&g_klock);
+    uint64_t clear_mode = c->x[2];
+    c->x[0] = c->x[1];
+    c->x[1] = r;
+    c->x[2] = 0;
+    c->x[3] = clear_mode;
+    guest_call(c, guest_sym("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE"));
+    LOG("[input] style set update event bound\n");
+}
+
+// The SDK vibration node graph stays recompiled; HID IPC 201/206 sends its
+// output to rumble.h / SDL using the native-layout handles below.
+HLE_FUNC("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", hid_init_vibration) { (void)c; }
+HLE_FUNC("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", hid_vibration_handles) {
+    uint32_t *out = (uint32_t *)(uintptr_t)c->x[0];
+    int n = (int)c->x[1] < 2 ? (int)c->x[1] : 2;
+    uint32_t id = *(uint32_t *)(uintptr_t)c->x[2];
+    // Native wire layout is style, player, device index, padding (one byte each).
+    // The old synthetic handles placed the style byte in padding.
+    for (int i = 0; i < n; i++) out[i] = 3u | ((id & 0xFF) << 8) | ((uint32_t)i << 16);
+    c->x[0] = (uint64_t)n;
+}
+HLE_FUNC("_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", hid_vibration_info) {
+    uint32_t *info = (uint32_t *)(uintptr_t)c->x[0];
+    uint32_t h = *(uint32_t *)(uintptr_t)c->x[1];
+    info[0] = 1;        // VibrationDeviceType_LinearResonantActuator
+    int side = rumble_side(h);
+    info[1] = side < 0 ? 0 : (uint32_t)side + 1;  // None=0, Left=1, Right=2
+}

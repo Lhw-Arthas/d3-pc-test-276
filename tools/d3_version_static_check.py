@@ -1,0 +1,276 @@
+"""Static regression checks for Diablo III build-ID recognition and fail-closed selection.
+
+This checks source invariants and, when supplied, local ExeFS main NSO headers. It does not
+import the game generator, generate code, or claim 2.7.6 runtime support.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+from pathlib import Path
+
+BUILD_ID_BYTES = 20
+NSO_BUILD_ID_FIELD_BYTES = 32
+NSO_HEADER_BYTES = 0x60
+NSO_BUILD_ID_OFFSET = 0x40
+EXPECTED_IDS = {
+    "d3_2_7_6": "9B9E182991F3F5B5F21746646854FA803B6D39A5",
+    "d3_2_7_7": "2607A74F5DF7754CC0357B5DF7E496931355D8CA",
+}
+
+
+class CheckError(ValueError):
+    """A static invariant or supplied NSO header did not pass validation."""
+
+
+def parse_build_id_hex(value: str) -> bytes:
+    """Parse the 20-byte (40 hex digit) ID used by runtime/game_addresses.c."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        raise CheckError("build ID must contain exactly 40 hexadecimal digits (20 bytes)")
+    return bytes.fromhex(value)
+
+
+def read_nso_build_id(header: bytes) -> bytes:
+    """Read the 20-byte build ID from a complete NSO header; field is 32 bytes at 0x40."""
+    if len(header) < NSO_HEADER_BYTES:
+        raise CheckError(f"truncated NSO header: need at least 0x{NSO_HEADER_BYTES:x} bytes")
+    if header[:4] != b"NSO0":
+        raise CheckError("invalid NSO magic (expected NSO0)")
+    field = header[NSO_BUILD_ID_OFFSET:NSO_BUILD_ID_OFFSET + NSO_BUILD_ID_FIELD_BYTES]
+    if len(field) != NSO_BUILD_ID_FIELD_BYTES:
+        raise CheckError("truncated NSO build-ID field")
+    # NSO reserves 32 bytes for the field; this project's IDs are 20-byte SHA-1 values.
+    return field[:BUILD_ID_BYTES]
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CheckError(f"cannot read {path}: {exc}") from exc
+
+
+def _check(condition: bool, message: str) -> None:
+    if not condition:
+        raise CheckError(message)
+
+
+def check_sources(workspace: Path) -> list[str]:
+    """Check current D3 IDs, source-level NSO parsing and fail-closed ordering."""
+    runtime_c = _read(workspace / "runtime/game_addresses.c")
+    runtime_h = _read(workspace / "runtime/game_addresses.h")
+    setup_c = _read(workspace / "runtime/d3_setup.c")
+    gen_py = _read(workspace / "tools/gen.py")
+    patch_276_py = _read(workspace / "tools/d3_gen_patch_276.py")
+    makefile = _read(workspace / "Makefile")
+    lasgen_spec = _read(workspace / "tools/lasgen.spec")
+    mods_h = _read(workspace / "runtime/hle/d3_mods.h")
+    mods_c = _read(workspace / "runtime/hle/d3_mods.c")
+    inflate_c = _read(workspace / "runtime/hle/d3_inflate.c")
+    clock_c = _read(workspace / "runtime/hle/d3_clock.c")
+    nso_py = _read(workspace / "tools/nso.py")
+
+    d3_entries = re.findall(
+        r'\{\s*"(d3_2_7_[67])"\s*,\s*"[^"]*"\s*,\s*"([0-9A-Fa-f]+)"\s*,\s*&ga_d3_zero\s*\}',
+        runtime_c,
+    )
+    _check(dict(d3_entries) == EXPECTED_IDS, "runtime/game_addresses.c D3 build-ID table differs from expected full IDs")
+    _check(all(len(build_id) == 40 for _, build_id in d3_entries), "runtime D3 IDs must be full 40-digit IDs")
+
+    # Public D3 predicates must each have a header declaration and one C definition.
+    for name in ("game_is_d3", "game_is_d3_276", "game_is_d3_277"):
+        _check(bool(re.search(rf"\bbool\s+{name}\s*\(\s*void\s*\)\s*;", runtime_h)),
+               f"missing version API declaration: {name}")
+        _check(len(re.findall(rf"\bbool\s+{name}\s*\(\s*void\s*\)\s*\{{", runtime_c)) == 1,
+               f"version API definition missing or duplicated: {name}")
+
+    # Runtime reads 0x60 bytes from the file start, checks NSO0, then copies 20 bytes at +0x40.
+    _check(bool(re.search(r"uint8_t\s+hdr\s*\[\s*0x60\s*\]", runtime_c)), "runtime NSO header read must cover 0x60 bytes")
+    _check(bool(re.search(r"fread\s*\(\s*hdr\s*,\s*1\s*,\s*sizeof\s+hdr\s*,\s*f\s*\)\s*==\s*sizeof\s+hdr\s*&&\s*!memcmp\s*\(\s*hdr\s*,\s*\"NSO0\"\s*,\s*4\s*\)", runtime_c)),
+           "runtime must reject short headers and invalid NSO magic")
+    _check(bool(re.search(r"memcpy\s*\(\s*id\s*,\s*hdr\s*\+\s*0x40\s*,\s*20\s*\)", runtime_c)),
+           "runtime must use the first 20 bytes of the 32-byte NSO build-ID field")
+
+    # Python's parser sees the 32-byte header field, then strips zero padding; it must not truncate to 20 field bytes.
+    _check(bool(re.search(r"self\.build_id\s*=\s*raw\[0x40:0x60\]\.rstrip\(b'\\0'\)\.hex\(\)", nso_py)),
+           "tools/nso.py build-ID extraction no longer covers the 32-byte NSO field")
+    _check("D3_MAIN_BUILD_ID = '" + EXPECTED_IDS["d3_2_7_7"] + "'" in gen_py,
+           "tools/gen.py must retain the full 2.7.7 build ID")
+    _check("D3_MAIN_BUILD_ID_276 = '" + EXPECTED_IDS["d3_2_7_6"] + "'" in gen_py,
+           "tools/gen.py must register the full 2.7.6 main build ID")
+    _check(bool(re.search(r"d3_276\s*=\s*args\.name\s*==\s*'main'\s*and\s*m\.nso\.build_id\.upper\(\)\s*==\s*D3_MAIN_BUILD_ID_276", gen_py)),
+           "tools/gen.py must route only the exact 2.7.6 build ID to its patcher")
+    _check(bool(re.search(r"d3_277\s*=\s*args\.name\s*==\s*'main'\s*and\s*m\.nso\.build_id\.upper\(\)\.startswith\(D3_MAIN_BUILD_ID\)", gen_py)),
+           "tools/gen.py 2.7.7 D3 routing changed; inspect before accepting")
+    _check("import d3_gen_patch_276" in gen_py and "D3_MAIN_BUILD_ID_276 if d3_276 else D3_MAIN_BUILD_ID" in gen_py,
+           "tools/gen.py must load and stamp the 2.7.6 patcher independently")
+    route = re.search(r"if d3_276:(?P<body>.*?)\n    elif args\.name == 'main':", gen_py, re.S)
+    _check(route is not None, "tools/gen.py D3 2.7.6/2.7.7 patcher branches are missing")
+    if route:
+        branches = re.split(r"\n        else:\n", route.group("body"), maxsplit=1)
+        _check(len(branches) == 2, "tools/gen.py D3 patcher branches are not separated")
+        if len(branches) == 2:
+            patch_276_branch, patch_277_branch = branches
+            _check("import d3_gen_patch_276" in patch_276_branch and
+                   "RANDO_CODE, VARIANT_FN, D3_ENTRY = {}, 'd3_mods_word', set()" in patch_276_branch and
+                   "D3_VARIANT_SITES.items()" in patch_276_branch and
+                   "expected {orig:#010x}" in patch_276_branch and
+                   "MOD_VARIANTS" not in patch_276_branch and "MOD_ENTRIES" not in patch_276_branch,
+                   "2.7.6 patcher must remain isolated from 2.7.7 variants and entry hooks")
+            _check("import d3_gen_patch" in patch_277_branch and
+                   "set(d3_gen_patch.MOD_ENTRIES)" in patch_277_branch and
+                   "d3_gen_patch.MOD_VARIANTS.items()" in patch_277_branch,
+                   "2.7.7 variant and entry-hook behavior must remain in its original branch")
+
+    _check(f'BUILD_ID = "{EXPECTED_IDS["d3_2_7_6"]}"' in patch_276_py,
+           "2.7.6 patcher must guard its expected build ID")
+    _check("D3_VARIANT_SITES = {" in patch_276_py and
+           "0x1DCFA4: (0x1101E108, (0x11000508,))" in patch_276_py and
+           "def note_variant_applied(offset: int)" in patch_276_py and
+           "instant-enchant instruction-variant target was not rendered" in patch_276_py and
+           "if D3_PATCH and hasattr(D3_PATCH, 'note_variant_applied')" in gen_py,
+           "2.7.6 instant-enchant variant must be exact-word checked and generation-covered")
+    _check("tools/d3_gen_patch_276.py" in makefile and "'d3_gen_patch_276'" in lasgen_spec,
+           "2.7.6 patcher must be included in GameLib identity and frozen generator imports")
+    _check("int d3_mods_season(void);" in mods_h and bool(re.search(r"int\s+d3_mods_season\s*\(void\)\s*\{", mods_c)),
+           "2.7.6 generated patch must call an existing runtime season API")
+    _check("d3_mods_season() > 0" in patch_276_py and "L_7000492ef0:;" in patch_276_py and
+           "L_7000492f04:;" in patch_276_py,
+           "2.7.6 SeasonDrop patch must use the validated source/target labels")
+    _check("SEASON_ENTRY_PATCHES = (" in patch_276_py and
+           "void f_7000056b10(Cpu *c)" in patch_276_py and
+           "void f_70001bf5f0(Cpu *c)" in patch_276_py and
+           "SEASON_INIT_LABEL = \"L_700005ff0c:;\"" in patch_276_py and
+           "SEASON_INIT_TAG = \"/* d3_gen_patch_276.py: season initialized */\"" in patch_276_py and
+           "d3_mods_season() > 0) {{ c->x[0] = 1; }} else {{" in patch_276_py and
+           "offline-season initialization target was not found" in patch_276_py and
+           "_season_init_applied" in patch_276_py and
+           "SEASON_CREATED_LABEL = \"L_70001bd140:;\"" in patch_276_py and
+           "SEASON_CREATED_TAG = \"/* d3_gen_patch_276.py: season created */\"" in patch_276_py and
+           "int season_ = d3_mods_season(); if (season_ > 0) {{ c->x[21] = (uint32_t)season_; }} else {{" in patch_276_py and
+           "SetGameParamsForHero season-created target was not found" in patch_276_py and
+           "_season_created_applied" in patch_276_py and
+           "SEASON_CONFIRM_ENTRY = \"void f_7000351cb0(Cpu *c) {\"" in patch_276_py and
+           "SEASON_CONFIRM_TAG = \"/* d3_gen_patch_276.py: season confirmation */\"" in patch_276_py and
+           "d3_mods_season_confirm(c) && COND_NE(c)" in patch_276_py and
+           "hero season-confirmation target was not found" in patch_276_py and
+           "_season_confirm_applied" in patch_276_py and
+           "SEASON_DROP2_ANCHOR = \"    c->x[30] = 0x700089788cull; f_700050e700(c);\\n\"" in patch_276_py and
+           "SEASON_DROP2_TARGET = \"L_70008978f4:;\"" in patch_276_py and
+           "d3_mods_season() > 0) { c->x[0] = 1; goto L_70008978f4; }" in patch_276_py and
+           "SeasonDropUnlock2 target was not found" in patch_276_py and
+           "_season_drop2_applied" in patch_276_py and
+           "GAME_COMMON_GATE_LABEL = \"L_70004cacb8:;\"" in patch_276_py and
+           "GAME_COMMON_GATE_TAG = \"/* d3_gen_patch_276.py: GameCommonData seasonal gate */\"" in patch_276_py and
+           "if (d3_mods_season() <= 0)" in patch_276_py and
+           "GameCommonData seasonal gate target was not found" in patch_276_py and
+           "_game_common_gate_applied" in patch_276_py and
+           "SEASON_SERVICE_PATCHES = (" in patch_276_py and
+           "void f_700072dfa0(Cpu *c) {" in patch_276_py and
+           "void f_700072df90(Cpu *c) {" in patch_276_py and
+           "d3_mods_season() > 0) { c->x[0] = (uint32_t)d3_mods_season(); return; }" in patch_276_py and
+           "_season_service_applied != {1, 2}" in patch_276_py and
+           "_season_entries_applied != {1, 2}" in patch_276_py and
+           "case 0x7000056b10ull" in mods_c and "case 0x70001bf5f0ull" in mods_c and
+           bool(re.search(r"uint32_t\s+d3_mods_season_created\s*\(uint32_t\s+v\)", mods_c)) and
+           bool(re.search(r"int\s+d3_mods_season_confirm\s*\(Cpu\s*\*c\)", mods_c)),
+           "offline-season entry hooks must match the mapped entries and existing HLE behavior")
+    menu_c = _read(workspace / "runtime/hle/d3_menu.c")
+    _check("MENU_SOURCE = \"void f_700035bf80(Cpu *c) {\"" in patch_276_py and
+           "d3_menu_hidden((uint32_t)c->x[0], (uint32_t)c->x[1])" in patch_276_py and
+           "MENU_LABEL_SOURCE = \"void f_700035bbe0(Cpu *c) {\"" in patch_276_py and
+           "d3_menu_label_id((uint32_t)c->x[0])" in patch_276_py and
+           "MENU_BUTTON_TARGET = \"L_70003617a4:;\"" in patch_276_py and
+           "d3_pc_settings_entry((uint32_t)c->x[8])" in patch_276_py and
+           "_menu_applied" in patch_276_py and "_menu_label_applied" in patch_276_py and
+           "_menu_button_applied" in patch_276_py and
+           "d3_options_tab_shown(1)" in patch_276_py and "d3_options_tab_shown(2)" in patch_276_py and
+           "_options_tabs_applied != {1, 2}" in patch_276_py and
+           "ONLINE_STATUS_PATCHES = (" in patch_276_py and "set(range(1, 7))" in patch_276_py and
+           "d3_online_status_shown()" in patch_276_py and
+           "UI_SOUND_ENTRY = \"void f_70004e5e50(Cpu *c) {\\n    FN_ENTER(0x70004e5e50ull);\\n\"" in patch_276_py and
+           "UI_PLAY_ENTRY = \"void f_7000315e10(Cpu *c) {\\n    FN_ENTER(0x7000315e10ull);\\n\"" in patch_276_py and
+           "d3_ui_sound_seen((uint32_t)c->x[0])" in patch_276_py and
+           "d3_ui_play_seen((uint32_t)c->x[0], c->x[30])" in patch_276_py and
+           "UI sound-ID target was not found" in patch_276_py and "UI sound-play target was not found" in patch_276_py and
+           "MAP_HINT_ENTRY = \"void f_70003e7250(Cpu *c) {\"" in patch_276_py and
+           "MAP_HINT_CALL = re.compile(" in patch_276_py and "expected four map-hint helper calls" in patch_276_py and
+           "d3_map_zoom_hints()" in patch_276_py and
+           bool(re.search(r"int\s+d3_menu_hidden\s*\(uint32_t\s+menu,\s*uint32_t\s+id\)", menu_c)) and
+           bool(re.search(r"uint32_t\s+d3_menu_label_id\s*\(uint32_t\s+id\)", menu_c)) and
+           bool(re.search(r"int\s+d3_pc_settings_entry\s*\(uint32_t\s+id\)", menu_c)) and
+           bool(re.search(r"int\s+d3_options_tab_shown\s*\(int\s+which\)", menu_c)) and
+           bool(re.search(r"int\s+d3_online_status_shown\s*\(void\)", menu_c)) and
+           bool(re.search(r"int\s+d3_map_zoom_hints\s*\(void\)", menu_c)) and
+           bool(re.search(r"void\s+d3_ui_sound_seen\s*\(uint32_t\s+id\)", menu_c)) and
+           bool(re.search(r"void\s+d3_ui_play_seen\s*\(uint32_t\s+snd,\s*uint64_t\s+lr\)", menu_c)),
+           "2.7.6 menu patches must target corroborated entries and existing runtime APIs")
+    _check("INFLATE_ENTRY = \"void f_7000012590(Cpu *c) {\\n    FN_ENTER(0x7000012590ull);\\n\"" in patch_276_py and
+           "INFLATE_CHECK_ANCHOR" in patch_276_py and "d3_inflate_fast(c)" in patch_276_py and
+           "d3_inflate_check(c)" in patch_276_py and
+           bool(re.search(r"bool\s+d3_inflate_fast\s*\(Cpu\s*\*c\)", inflate_c)) and
+           bool(re.search(r"void\s+d3_inflate_check\s*\(Cpu\s*\*c\)", inflate_c)),
+           "2.7.6 inflate patches must match the validated reference sites and runtime APIs")
+    _check("TICK_ENTRY = \"void f_70007b7520(Cpu *c) {\\n    FN_ENTER(0x70007b7520ull);\\n\"" in patch_276_py and
+           "d3_tick_mark()" in patch_276_py and
+           bool(re.search(r"void\s+d3_tick_mark\s*\(void\)\s*\{", clock_c)),
+           "2.7.6 world-step hook must match the exact mapped entry and runtime API")
+
+    setup_id = re.search(r'D3_BUILD_ID\[\]\s*=\s*"([0-9A-Fa-f]+)"', setup_c)
+    _check(setup_id is not None and setup_id.group(1).upper() == EXPECTED_IDS["d3_2_7_7"],
+           "runtime/d3_setup.c must retain the 2.7.7 setup ID")
+    _check(bool(re.search(r"fseek\s*\(\s*f\s*,\s*0x40\s*,\s*SEEK_SET\s*\).*?fread\s*\(\s*id\s*,\s*1\s*,\s*20\s*,\s*f\s*\)", setup_c, re.S)),
+           "runtime/d3_setup.c must read the 20-byte ID at NSO offset 0x40")
+    _check("main_is_277(\"extracted/exefs/main\")" in setup_c and "main_is_276" not in setup_c,
+           "D3 setup must keep the existing 2.7.7-only path (not imply 2.7.6 setup support)")
+
+    reject = re.search(r'if\s*\(\s*!strcmp\s*\(\s*v->key\s*,\s*"d3_2_7_6"\s*\)\s*\)\s*\{(?P<body>.*?)\n\s*\}', runtime_c, re.S)
+    _check(reject is not None and "return false;" in reject.group("body"),
+           "2.7.6 must be explicitly rejected in game_version_select")
+    reject_at = reject.start()
+    return_at = runtime_c.index("return false;", reject.start(), reject.end())
+    assignments = [m.start() for m in re.finditer(r"\b(?:g_version|g_ga)\s*=", runtime_c)]
+    _check(all(pos > return_at for pos in assignments),
+           "g_version/g_ga must not be assigned before the 2.7.6 fail-closed return")
+    _check("g_version = v;" in runtime_c and "g_ga = v->addrs;" in runtime_c,
+           "accepted-version assignments were not found after the 2.7.6 rejection")
+    return [
+        "source IDs: full 40-hex-digit values match expected 2.7.6/2.7.7 IDs",
+        "NSO representation: runtime uses 20 ID bytes from the 32-byte field; Python reads the full field",
+        "version APIs match; 2.7.6 rejection precedes g_version/g_ga assignment; 2.7.7 setup/generator paths retained",
+    ]
+
+
+def check_main_nso(path: Path, expected_id: str) -> str:
+    """Validate one local main NSO header against an expected 40-digit ID."""
+    wanted = parse_build_id_hex(expected_id)
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(NSO_HEADER_BYTES)
+    except OSError as exc:
+        raise CheckError(f"cannot read {path}: {exc}") from exc
+    actual = read_nso_build_id(header)
+    _check(actual == wanted, f"{path}: build ID {actual.hex().upper()} does not match {expected_id.upper()}")
+    return f"{path}: {actual.hex().upper()} matched"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, default=Path(__file__).resolve().parent.parent,
+                        help="repository root (default: inferred from this script)")
+    parser.add_argument("--exefs-276", type=Path, help="2.7.6 ExeFS folder containing main")
+    parser.add_argument("--exefs-277", type=Path, help="2.7.7 ExeFS folder containing main")
+    args = parser.parse_args(argv)
+    try:
+        for result in check_sources(args.workspace.resolve()):
+            print(f"PASS {result}")
+        for version, folder in (("d3_2_7_6", args.exefs_276), ("d3_2_7_7", args.exefs_277)):
+            if folder is not None:
+                print("PASS " + check_main_nso(folder / "main", EXPECTED_IDS[version]))
+    except CheckError as exc:
+        parser.error(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

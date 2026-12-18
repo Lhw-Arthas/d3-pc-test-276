@@ -1,0 +1,553 @@
+#include "settings.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "hle.h"
+#include "input_bind.h"
+
+#define SETTINGS_FILE settings_file()
+
+// LARECOMP_SETTINGS=<path>: another settings file (test runs never touch the player's larecomp.ini)
+static const char *settings_file(void) {
+    const char *e = getenv("LARECOMP_SETTINGS");
+    return e && *e ? e : "larecomp.ini";
+}
+
+const char *const g_enemy_colour_modes[N_ENEMY_COLOUR_MODES] = {"Off", "Random per seed", "Random every load"};
+static const char *const k_enemy_colour_keys[N_ENEMY_COLOUR_MODES] = {"off", "seed", "load"};  // (larecomp.ini)
+const char *const g_screen_filters[N_SCREEN_FILTERS] = {"Off", "Game Boy", "Game Boy Color", "Grayscale"};
+static const char *const k_screen_filter_keys[N_SCREEN_FILTERS] = {"off", "gameboy", "gameboy_color", "grayscale"};  // (else: off)
+
+Settings g_settings = {
+    .aspect = ASPECT_UNLOCKED,
+    .fullscreen = true,
+    .display_mode = DISPLAY_BORDERLESS,  // (the tester 2026-11-15: borderless full screen by default)
+    .volume = 1.0f,
+    .music_volume = 1.0f,
+    .d3_move = 100,
+    .d3_atk = 100,
+    .d3_xp = 1,
+    .d3_gold = 1,
+    .d3_mats = 1,
+    .d3_dmg = 1,
+    .d3_amiibo = 1,
+    .effects_volume = 1.0f,
+    .reverb = true,
+    .movie_audio = true,
+    .rumble = true,
+    .rumble_strength = 100,
+    .stick_sens = 100,
+    .controller_light = true,
+    .menu_confirm = MENU_CONFIRM_CONTROLLER,
+    .show_fps = false,
+    .inv_keys = true,
+    .tracker = true,
+    .tracker_filters = -1,
+    .chaos_letters = CHAOS_LETTERS_MAP,
+    .diff_damage = 1.0f,
+    .walk_speed = 1.0f,
+    .walk_speed_dungeons = false,
+    .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
+    .sharpen = 5,
+    .hd_textures = 1,
+    .gtao = 0,
+    .d3_look_strength = 100,
+    .d3_zoom = 100,
+    .frame_rate = 60,
+    .game_fxaa = 0,
+    .upscaler_auto = true,
+    .res_auto = true,
+    .livesplit_host = "localhost:16834",
+    .key_wheel_steps = true,  // (GitHub #31: Right / Left = next slot clockwise / counterclockwise, Up / Down = across)
+    .key_stick_smooth = true,  // (GitHub #20: the player asked for it, as yuzu's "Emulate analog with keyboard input")
+#ifndef __APPLE__
+    .bg_input = true,  // (as before the setting; on macOS it needs Input Monitoring permission, so Off there)
+#endif
+};
+
+// The game's own text languages: its RomFS carries these per region (regionUS/USen|USes|USfr, regionEU/EUen|EUes|...,
+// regionJP/JPja, regionKR/KRkr, regionTW/TWch, regionCN/CNch), and the game picks one from the system language it
+// reads back (runtime/services/am.c), exactly as it does on the console. Codes as the Switch reports them, except for
+// the Chinese ones: the game only recognizes zh-Hans / zh-Hant and falls back to Japanese when told zh-CN / zh-TW.
+const char *const g_language_codes[N_LANGUAGES] = {"auto", "ja", "en-US", "es", "fr", "de", "it", "nl", "ru", "ko",
+                                                   "zh-Hans", "zh-Hant"};
+const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English", "Spanish", "French", "German",
+                                                   "Italian", "Dutch", "Russian", "Korean", "Chinese (Simplified)",
+                                                   "Chinese (Traditional)"};
+
+// LANG_AUTO: the host's own language (LANG=es_ES.UTF-8 -> es), en-US when it is none of the game's. Linux only:
+// macOS / Windows apps get no locale variables from the system, so Auto is English there (pick one in settings).
+static const char *host_language(void) {
+#ifndef __linux__
+    return "en-US";
+#endif
+    const char *e = getenv("LC_ALL");
+    if (!e || !*e) e = getenv("LC_MESSAGES");
+    if (!e || !*e) e = getenv("LANG");
+    if (!e || !*e || !strcmp(e, "C") || !strcmp(e, "POSIX")) return "en-US";
+    if (!strncmp(e, "zh", 2) && (!e[2] || strchr("_-.@", e[2]))) {
+        char locale[64];
+        snprintf(locale, sizeof locale, "%s", e);
+        locale[strcspn(locale, ".@")] = 0;
+        for (char *p = locale; *p; ++p) *p = (char)tolower((unsigned char)*p);
+        bool traditional = false;
+        char *next;
+        for (char *part = strtok_r(locale, "_-", &next); part; part = strtok_r(NULL, "_-", &next)) {
+            // An explicit script takes precedence over the region, e.g. zh-Hans-HK.
+            if (!strcmp(part, "hant")) return "zh-Hant";
+            if (!strcmp(part, "hans")) return "zh-Hans";
+            if (!strcmp(part, "tw") || !strcmp(part, "hk") || !strcmp(part, "mo")) traditional = true;
+        }
+        return traditional ? "zh-Hant" : "zh-Hans";
+    }
+    char l[8] = {0};
+    size_t n = 0;
+    for (const char *p = e; *p && *p != '.' && *p != '@' && *p != '_' && n < sizeof l - 1; p++) l[n++] = *p;
+    static const struct { const char *loc, *code; } map[] = {{"ja", "ja"}, {"ko", "ko"}, {"ru", "ru"}, {"nl", "nl"},
+                                                             {"de", "de"}, {"it", "it"}, {"fr", "fr"}, {"es", "es"}};
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+        if (!strcmp(l, map[i].loc)) return map[i].code;
+    return "en-US";
+}
+
+const char *settings_language(void) {
+    int i = g_settings.language;
+    return i > LANG_AUTO && i < N_LANGUAGES ? g_language_codes[i] : host_language();
+}
+
+const char *settings_language_name(void) {
+    const char *c = settings_language();
+    for (int i = 0; i < N_LANGUAGES; i++)
+        if (!strcmp(c, g_language_codes[i])) return g_language_names[i];
+    return "English";
+}
+
+int g_default_upscaler = UPSCALE_SHARP;
+int g_default_res_mode = RES_MATCH;
+bool g_gpu_integrated;
+int g_gpu_vram_mb;
+
+static const char *res_name(int m) {
+    static char n[8];
+    if (m == RES_P720) return "720p";
+    if (m == RES_P1440) return "1440p";
+    if (m >= 1 && m <= 8) { snprintf(n, sizeof n, "%dx", m); return n; }
+    return m == RES_DYNAMIC ? "dynamic" : m == RES_Q75 ? "75%" : m == RES_Q50 ? "50%" : m == RES_Q25 ? "25%" : "match";
+}
+
+static bool g_music_key;  // (the settings file has music_volume: else Diablo III starts at its 100%, D3_MUSIC_BASE)
+void settings_apply_game_fixed(void) {
+    extern bool game_is_d3(void);
+    if (game_is_d3() && !g_music_key) g_settings.music_volume = D3_MUSIC_BASE, g_music_key = true;
+    if (!game_is_d3() || getenv("D3_VIDEO_ALL")) return;
+    g_settings.upscaler = UPSCALE_SHARP, g_settings.upscaler_auto = false;
+    g_settings.sharpen = 10;
+    g_settings.antialias = AA_SMAA;
+    g_settings.game_fxaa = 0;
+    if (g_settings.frame_rate > 120) g_settings.frame_rate = 120;  // (240 tops out near 135: a latency chain)
+}
+
+void settings_resolve_defaults(bool integrated) {
+    const char *e = getenv("LARECOMP_INTEGRATED");
+    if (e && *e) integrated = atoi(e) != 0;
+    g_gpu_integrated = integrated;
+    g_default_upscaler = integrated ? UPSCALE_BILINEAR : UPSCALE_SHARP;
+    // (Diablo III) the default Internal resolution by graphics card (the tester 2026-11-15: it has to run on lower-end PCs too;
+    // the main menu at 8K alone takes ~5 ms of an RTX 5080's time - the cost goes with the pixels drawn): integrated or
+    // under 7 GB -> Native (the screen's own size), under 12 GB -> "1080p" (drawn at 4K), else "1440p" (drawn at 6K)
+    g_default_res_mode = integrated || (g_gpu_vram_mb && g_gpu_vram_mb < 7000) ? RES_MATCH
+                       : g_gpu_vram_mb && g_gpu_vram_mb < 12000 ? 2 : 3;
+    if (g_settings.upscaler_auto) g_settings.upscaler = g_default_upscaler;
+    if (g_settings.res_auto) g_settings.res_mode = g_default_res_mode;
+    settings_apply_game_fixed();
+    LOG("[settings] %s GPU: upscaler %s (%s), resolution %s (%s), anti-aliasing %s\n", integrated ? "integrated" : "discrete / other",
+        g_settings.upscaler == UPSCALE_BILINEAR ? "bilinear" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "metalfx",
+        g_settings.upscaler_auto ? "default" : "chosen", res_name(g_settings.res_mode), g_settings.res_auto ? "default" : "chosen",
+        g_settings.antialias == AA_SMAA ? "smaa" : "off");
+}
+
+// ------------------------------------------------------------------ safe start
+// (idea from NSD3Recomp's safe start; our own code) <settings file>.starting counts starts that never got going: written
+// when the settings are first read and again when the game boots (PLAY), removed once the start screen has shown for a
+// few seconds or the game has drawn 600 frames since it booted. Two failed starts in a row (a crash, a hang, a black
+// screen closed by the player) and the third start goes back to the display / graphics defaults - the settings most
+// likely to stop the game starting - after copying larecomp.ini to larecomp.ini.before_safe_start. Gameplay settings,
+// cheats and bindings are kept. D3_SAFE_START_AFTER=<n>: after n failed starts instead (0: never).
+bool g_safe_start;           // this start went back to the safe display settings
+static int g_start_count;    // failed starts in a row, this one included
+static int g_safe_failed;    // (safe start: the failed starts before it)
+static bool g_start_pending; // the marker is there for this start
+static uint64_t g_start_armed_frame;
+static void start_mark_path(char *out, size_t n) { snprintf(out, n, "%s.starting", SETTINGS_FILE); }
+static void start_mark_write(void) {
+    char p[1200];
+    start_mark_path(p, sizeof p);
+    FILE *m = fopen(p, "w");
+    if (m) { fprintf(m, "%d\n", g_start_count); fclose(m); }
+    g_start_pending = true;
+}
+void settings_start_ok(const char *why) {
+    if (!g_start_pending) return;
+    g_start_pending = false;
+    char p[1200];
+    start_mark_path(p, sizeof p);
+    remove(p);
+    g_start_count = 0;
+    LOG("[settings] start ok (%s)\n", why);
+}
+void settings_start_arm(uint64_t frame) {  // (the game boots: main.c boot)
+    settings_load();  // (the count from the last starts first: without the start screen nothing has read it yet)
+    if (!g_start_pending) g_start_count++;  // (still pending since the settings were read: the same start)
+    g_start_armed_frame = frame;
+    start_mark_write();
+}
+void settings_start_frame(uint64_t frame) {  // (each game frame: device.c present_hooks)
+    if (g_start_pending && frame >= g_start_armed_frame + 600) settings_start_ok("600 frames drawn");
+}
+static void safe_start_apply(int failed) {
+    char bak[1200];
+    snprintf(bak, sizeof bak, "%s.before_safe_start", SETTINGS_FILE);
+    FILE *in = fopen(SETTINGS_FILE, "rb"), *out = in ? fopen(bak, "wb") : NULL;
+    if (in && out) { char buf[4096]; size_t n; while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out); }
+    if (out) fclose(out);
+    if (in) fclose(in);
+    g_settings.display_mode = DISPLAY_BORDERLESS, g_settings.fullscreen = true;
+    g_settings.res_auto = true, g_settings.upscaler_auto = true;  // (the GPU's defaults: settings_resolve_defaults)
+    g_settings.frame_rate = 60;
+    g_settings.gtao = 0;
+    g_settings.d3_zoom = 100;
+    g_settings.hd_textures = 1;
+    g_settings.ps4_textures = 0;  // (the larger textures need more memory)
+    g_settings.d3_shadows = 0;
+    LOG("[settings] SAFE START: the last %d starts didn't get going, so the display settings are back to their defaults "
+        "(Borderless windowed, Internal resolution auto, 60 fps, Ambient Occlusion Off, Camera zoom 100%%, PS4 textures and Sharper shadows Off); the old "
+        "settings are in %s\n", failed, bak);
+}
+
+void settings_load(void) {
+    static bool loaded;
+    if (loaded) return;
+    loaded = true;
+    {   // safe start: the failed starts before this one
+        char p[1200];
+        start_mark_path(p, sizeof p);
+        FILE *m = fopen(p, "r");
+        int prev = 0;
+        if (m) { if (fscanf(m, "%d", &prev) != 1) prev = 0; fclose(m); }
+        const char *e = getenv("D3_SAFE_START_AFTER");
+        int after = e && *e ? atoi(e) : 2;
+        g_safe_start = after > 0 && prev >= after;
+        g_safe_failed = prev;
+        g_start_count = g_safe_start ? 1 : prev + 1;
+        start_mark_write();
+        if (prev) LOG("[settings] %d start%s before this one didn't get going%s\n", prev, prev == 1 ? "" : "s",
+                      g_safe_start ? ": safe start" : "");
+    }
+    FILE *f = fopen(SETTINGS_FILE, "r");
+    if (!f) return;
+    char line[256];
+    bool tip_key = false, aspect_key = false, saw_display_mode = false;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char key[64];
+        char val[128] = {0};
+        int fields = sscanf(line, " %63[^= ] = %127[^\n]", key, val);
+        if (fields < 1) continue;
+        if (!strcmp(key, "rando_seed")) {
+            strlcpy(g_settings.rando_seed, val, sizeof g_settings.rando_seed);
+            continue;
+        }
+        if (fields != 2) continue;
+        if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
+        else if (!strcmp(key, "fullscreen")) {  // (older files: on = borderless; display_mode, when there, wins)
+            g_settings.fullscreen = atoi(val) != 0;
+            if (!saw_display_mode) g_settings.display_mode = g_settings.fullscreen ? DISPLAY_BORDERLESS : DISPLAY_WINDOWED;
+        } else if (!strcmp(key, "display_mode")) {
+            saw_display_mode = true;
+            g_settings.display_mode = !strcmp(val, "exclusive") ? DISPLAY_EXCLUSIVE : !strcmp(val, "borderless") ? DISPLAY_BORDERLESS
+                                                                                                                 : DISPLAY_WINDOWED;
+            g_settings.fullscreen = g_settings.display_mode != DISPLAY_WINDOWED;
+        }
+        else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
+        else if (!strcmp(key, "music_volume")) g_settings.music_volume = (float)atof(val), g_music_key = true;
+        else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = (float)atof(val);
+        else if (!strcmp(key, "d3_season")) g_settings.d3_season = atoi(val);
+        else if (!strcmp(key, "d3_buffs")) g_settings.d3_buffs = (unsigned)strtoul(val, NULL, 0);
+        else if (!strcmp(key, "d3_cheats")) g_settings.d3_cheats = (unsigned)strtoul(val, NULL, 0);
+        else if (!strcmp(key, "d3_wide")) g_settings.d3_wide = atoi(val) != 0;
+        else if (!strcmp(key, "d3_extras")) g_settings.d3_extras = (unsigned)strtoul(val, NULL, 0);
+        else if (!strcmp(key, "d3_item_level")) { int v = atoi(val); g_settings.d3_item_level = v < 0 ? 0 : v > 70 ? 70 : v; }
+        else if (!strcmp(key, "d3_loot")) g_settings.d3_loot = atoi(val);
+        else if (!strcmp(key, "d3_move")) g_settings.d3_move = atoi(val);
+        else if (!strcmp(key, "d3_atk")) g_settings.d3_atk = atoi(val);
+        else if (!strcmp(key, "d3_xp")) g_settings.d3_xp = atoi(val);
+        else if (!strcmp(key, "d3_gold")) g_settings.d3_gold = atoi(val);
+        else if (!strcmp(key, "d3_mats")) g_settings.d3_mats = atoi(val);
+        else if (!strcmp(key, "d3_dmg")) g_settings.d3_dmg = atoi(val);
+        else if (!strcmp(key, "d3_amiibo")) g_settings.d3_amiibo = atoi(val);
+        else if (!strcmp(key, "d3_stash")) g_settings.d3_stash = atoi(val);
+        else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
+        else if (!strcmp(key, "movie_audio")) g_settings.movie_audio = atoi(val) != 0;
+        else if (!strcmp(key, "sound_mono")) g_settings.sound_mono = atoi(val) != 0;
+        else if (!strcmp(key, "show_fps")) g_settings.show_fps = atoi(val) != 0;
+        else if (!strcmp(key, "resolution")) {  // (auto: never chosen, the GPU's default)
+            int n = atoi(val);
+            g_settings.res_auto = !strcmp(val, "auto");
+            if (g_settings.res_auto) { g_settings.res_mode = g_default_res_mode; continue; }
+            g_settings.res_mode = !strcmp(val, "720p") ? RES_P720 : !strcmp(val, "1440p") ? RES_P1440 :
+                                  !strcmp(val, "1080p") ? 1 : !strcmp(val, "4k") || !strcmp(val, "4K") ? 2 :
+                                  !strcmp(val, "dynamic") ? RES_DYNAMIC : (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
+                                  !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
+                                  (n >= 1 && n <= 4) ? n : n > 4 ? 4 : RES_MATCH;  // (5x-8x were removed)
+        }
+        else if (!strcmp(key, "upscaler")) {  // (metalfx / fsr1: this OS's; auto: never chosen, the GPU's default)
+            g_settings.upscaler_auto = !strcmp(val, "auto");
+            if (!g_settings.upscaler_auto) g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR : UPSCALE_SHARP;
+            else g_settings.upscaler = g_default_upscaler;
+        }
+        else if (!strcmp(key, "game_fxaa")) g_settings.game_fxaa = atoi(val) != 0;
+        else if (!strcmp(key, "frame_rate")) { int v = atoi(val); g_settings.frame_rate = v >= 240 ? 240 : v >= 120 ? 120 : 60; }
+        else if (!strcmp(key, "hd_textures")) g_settings.hd_textures = atoi(val) != 0;
+        else if (!strcmp(key, "ps4_textures")) g_settings.ps4_textures = atoi(val) != 0;
+        else if (!strcmp(key, "texture_detail")) { int v = atoi(val); g_settings.d3_texdetail = v < 0 ? 0 : v > 2 ? 2 : v; }
+        else if (!strcmp(key, "d3_shadows")) g_settings.d3_shadows = atoi(val) != 0;
+        else if (!strcmp(key, "d3_coop_effects")) g_settings.d3_coopfx = atoi(val) != 0;
+        else if (!strcmp(key, "d3_text_size")) { int v = atoi(val); g_settings.d3_text_size = v < 0 ? 0 : v > 2 ? 2 : v; }
+        else if (!strcmp(key, "d3_zoom")) { int v = atoi(val); g_settings.d3_zoom = v < 100 ? 100 : v > 140 ? 140 : v; }
+        else if (!strcmp(key, "anisotropic")) { int v = atoi(val); g_settings.aniso = v >= 16 ? 16 : v >= 8 ? 8 : v >= 4 ? 4 : v >= 2 ? 2 : 0; }
+        else if (!strcmp(key, "d3_look")) { int v = atoi(val); g_settings.d3_look = v < 0 ? 0 : v > 7 ? 7 : v; }
+        else if (!strcmp(key, "d3_look_strength")) { int v = atoi(val); g_settings.d3_look_strength = v < 0 ? 0 : v > 100 ? 100 : v; }
+        else if (!strcmp(key, "d3_vignette")) { int v = atoi(val); g_settings.d3_vignette = v < 0 ? 0 : v > 100 ? 100 : v; }
+        else if (!strcmp(key, "d3_grain")) { int v = atoi(val); g_settings.d3_grain = v < 0 ? 0 : v > 100 ? 100 : v; }
+        else if (!strcmp(key, "d3_fog")) { int v = atoi(val); g_settings.d3_fog = v < 0 ? 0 : v > 100 ? 100 : v; }
+        else if (!strcmp(key, "d3_depth_lines")) { int v = atoi(val); g_settings.d3_depth_lines = v < 0 ? 0 : v > 100 ? 100 : v; }
+        else if (!strcmp(key, "gtao")) { int v = atoi(val); g_settings.gtao = v < 0 ? 0 : v > 2 ? 2 : v; }
+        else if (!strcmp(key, "sharpen")) { int v = atoi(val); g_settings.sharpen = v < 0 ? 0 : v > 10 ? 10 : v; }
+        else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : AA_SMAA;  // ("fxaa": SMAA now)
+        else if (!strcmp(key, "inv_keys")) g_settings.inv_keys = atoi(val) != 0;
+        else if (!strcmp(key, "dpad_move")) g_settings.dpad_move = atoi(val) != 0;
+        else if (!strcmp(key, "key_stick_smooth")) g_settings.key_stick_smooth = atoi(val) != 0;
+        else if (!strcmp(key, "voice_language")) g_settings.voice_language = atoi(val);
+        else if (!strcmp(key, "key_wheel_steps")) g_settings.key_wheel_steps = atoi(val) != 0;
+        else if (!strcmp(key, "d3_mouse")) { int v = atoi(val); g_settings.d3_mouse = v < 0 ? 0 : v > 2 ? 2 : v; }
+        else if (!strcmp(key, "rumble")) g_settings.rumble = atoi(val) != 0;
+        else if (!strcmp(key, "rumble_strength")) g_settings.rumble_strength = atoi(val);
+        else if (!strcmp(key, "stick_deadzone")) { int v = atoi(val); g_settings.stick_deadzone = v < 0 ? 0 : v > 40 ? 40 : v; }
+        else if (!strcmp(key, "stick_sensitivity")) { int v = atoi(val); g_settings.stick_sens = v < 50 ? 50 : v > 200 ? 200 : v; }
+        else if (!strcmp(key, "controller_light")) g_settings.controller_light = atoi(val) != 0;
+        else if (!strcmp(key, "background_input")) g_settings.bg_input = atoi(val) != 0;
+        else if (!strcmp(key, "move_360")) g_settings.move_360 = atoi(val) != 0;
+        else if (!strcmp(key, "blur_removal")) g_settings.blur_removal = atoi(val) != 0;
+        else if (!strcmp(key, "hide_hero_icon")) g_settings.hide_hero_icon = atoi(val) != 0;
+        else if (!strcmp(key, "mirror_mode")) g_settings.mirror_mode = atoi(val) != 0;
+        else if (!strcmp(key, "prompts")) g_settings.prompts = !strcmp(val, "nintendo") ? PROMPTS_NINTENDO : !strcmp(val, "xbox") ?
+                                                              PROMPTS_XBOX : !strcmp(val, "playstation") ? PROMPTS_PLAYSTATION : !strcmp(val, "keyboard") ? PROMPTS_KEYBOARD : PROMPTS_AUTO;
+        else if (!strcmp(key, "menu_confirm")) g_settings.menu_confirm = !strcmp(val, "game") ? MENU_CONFIRM_GAME
+                                                                                                  : MENU_CONFIRM_CONTROLLER;
+        else if (!strcmp(key, "language")) {  // ("auto" or one of the game's codes; anything else: auto)
+            // (zh-CN / zh-TW: what a settings file from before this wrote; the game reads zh-Hans / zh-Hant)
+            const char *v = !strcmp(val, "zh-CN") ? "zh-Hans" : !strcmp(val, "zh-TW") ? "zh-Hant" : val;
+            g_settings.language = LANG_AUTO;
+            for (int i = 1; i < N_LANGUAGES; i++)
+                if (!strcmp(v, g_language_codes[i])) g_settings.language = i;
+        }
+        else if (!strcmp(key, "tracker")) g_settings.tracker = atoi(val) != 0;
+        else if (!strcmp(key, "tracker_filters")) g_settings.tracker_filters = atoi(val);
+        else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
+        else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
+        else if (!strcmp(key, "onedrive_kept")) g_settings.onedrive_kept = atoi(val) != 0;
+        else if (!strcmp(key, "chaos_letters"))
+            g_settings.chaos_letters = !strcmp(val, "off") ? CHAOS_LETTERS_OFF : !strcmp(val, "explored") ? CHAOS_LETTERS_EXPLORED : CHAOS_LETTERS_MAP;
+        else if (!strcmp(key, "cheat_hearts")) g_settings.cheat_hearts = atoi(val) != 0;
+        else if (!strcmp(key, "cheat_ammo")) g_settings.cheat_ammo = atoi(val) != 0;
+        else if (!strcmp(key, "cheat_rupees")) g_settings.cheat_rupees = atoi(val) != 0;
+        else if (!strcmp(key, "cheat_hookshot")) g_settings.cheat_hookshot = atoi(val) != 0;
+        else if (!strcmp(key, "no_buff_drops")) g_settings.no_buff_drops = atoi(val) != 0;
+        else if (!strcmp(key, "diff_damage")) g_settings.diff_damage = (float)atof(val);
+        else if (!strcmp(key, "walk_speed")) g_settings.walk_speed = (float)atof(val);
+        else if (!strcmp(key, "walk_speed_dungeons")) g_settings.walk_speed_dungeons = atoi(val) != 0;
+        else if (!strcmp(key, "diff_ohko")) g_settings.diff_ohko = atoi(val) != 0;
+        else if (!strcmp(key, "diff_hero")) g_settings.diff_hero = atoi(val) != 0;
+        else if (!strcmp(key, "timer")) g_settings.timer = atoi(val) != 0;
+        else if (!strcmp(key, "timer_position")) g_settings.timer_pos = !strcmp(val, "right") ? TIMER_POS_RIGHT : TIMER_POS_LEFT;
+        else if (!strcmp(key, "livesplit")) g_settings.livesplit = atoi(val) != 0;
+        else if (!strcmp(key, "rando_options")) strlcpy(g_settings.rando_options, val, sizeof g_settings.rando_options);
+        else if (!strcmp(key, "coop_saves")) { int v = atoi(val); g_settings.d3_coop_saves = v < 0 ? 0 : v > 2 ? 2 : v; }
+        else if (!strcmp(key, "lan_play")) g_settings.lan_play = atoi(val) != 0;
+        else if (!strcmp(key, "lan_vpn")) g_settings.lan_vpn = atoi(val) != 0;
+        else if (!strcmp(key, "lan_peers")) strlcpy(g_settings.lan_peers, val, sizeof g_settings.lan_peers);
+        else if (!strcmp(key, "lan_room")) strlcpy(g_settings.lan_room, val, sizeof g_settings.lan_room);
+        else if (!strcmp(key, "player_name")) strlcpy(g_settings.player_name, val, sizeof g_settings.player_name);
+        else if (!strcmp(key, "livesplit_host")) strlcpy(g_settings.livesplit_host, val, sizeof g_settings.livesplit_host);
+        else if (!strcmp(key, "tunic")) col_parse(&g_settings.tunic, val);  // (colour rows: runtime/cosmetic_colour.c)
+        else if (!strcmp(key, "hearts")) col_parse(&g_settings.hearts, val);
+        else if (!strcmp(key, "hair")) col_parse(&g_settings.hair, val);
+        else if (!strcmp(key, "shield")) col_parse(&g_settings.shield, val);
+        else if (!strcmp(key, "skin")) col_parse(&g_settings.skin, val);
+        else if (!strcmp(key, "leaves")) col_parse(&g_settings.leaves, val);
+        else if (!strcmp(key, "grass")) col_parse(&g_settings.grass, val);
+        else if (!strcmp(key, "sand")) col_parse(&g_settings.sand, val);
+        else if (!strcmp(key, "screen_filter")) {
+            for (int i = 0; i < N_SCREEN_FILTERS; i++) if (!strcmp(val, k_screen_filter_keys[i])) g_settings.screen_filter = i;
+        }
+        else if (!strcmp(key, "enemy_colours")) {
+            for (int i = 0; i < N_ENEMY_COLOUR_MODES; i++) if (!strcmp(val, k_enemy_colour_keys[i])) g_settings.enemy_colours = i;
+        }
+        else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
+    }
+    fclose(f);
+    if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
+    if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
+    if (g_settings.volume < 0) g_settings.volume = 0;
+    if (g_settings.volume > 2) g_settings.volume = 2;
+    if (g_settings.music_volume < 0) g_settings.music_volume = 0;
+    if (g_settings.music_volume > 6) g_settings.music_volume = 6;  // (200% of D3_MUSIC_BASE)
+    if (g_settings.effects_volume < 0) g_settings.effects_volume = 0;
+    if (g_settings.effects_volume > 2) g_settings.effects_volume = 2;
+    if (g_settings.rumble_strength < 25 || g_settings.rumble_strength > 100) g_settings.rumble_strength = 100;
+    LOG("[settings] loaded %s\n", SETTINGS_FILE);
+    if (g_safe_start) { safe_start_apply(g_safe_failed); settings_save(); }
+}
+
+// Written to <file>.tmp and then moved over larecomp.ini in one step (polish pass): written in place, a crash, a power
+// cut or a full disk mid-write left a cut-off or empty file, and every setting (cheats, display, bindings) went back to
+// its default at the next start. Two threads saving at once take turns.
+static bool settings_write(const char *path);
+void settings_save(void) {
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    while (atomic_flag_test_and_set(&busy)) {}
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s.tmp", SETTINGS_FILE);
+    if (settings_write(tmp)) {
+#ifdef _WIN32
+        bool moved = MoveFileExA(tmp, SETTINGS_FILE, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+        bool moved = rename(tmp, SETTINGS_FILE) == 0;
+#endif
+        if (!moved) {  // (larecomp.ini held open by another program: written in place, as before)
+            remove(tmp);
+            if (!settings_write(SETTINGS_FILE)) LOG("[settings] cannot write %s\n", SETTINGS_FILE);
+        }
+    } else if (!settings_write(SETTINGS_FILE)) LOG("[settings] cannot write %s\n", SETTINGS_FILE);
+    atomic_flag_clear(&busy);
+}
+static bool settings_write(const char *path) {
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
+    fprintf(f, "# LAS Recomp settings (edited from the in-game menu: F1, Esc, or Minus+Plus on a controller)\n");
+    fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "unlocked");
+    fprintf(f, "fullscreen = %d\n", g_settings.display_mode != DISPLAY_WINDOWED);
+    fprintf(f, "display_mode = %s\n", g_settings.display_mode == DISPLAY_EXCLUSIVE ? "exclusive"
+                                       : g_settings.display_mode == DISPLAY_BORDERLESS ? "borderless" : "windowed");
+    fprintf(f, "volume = %.2f\n", g_settings.volume);
+    fprintf(f, "music_volume = %.2f\n", g_settings.music_volume);
+    fprintf(f, "effects_volume = %.2f\n", g_settings.effects_volume);
+    fprintf(f, "d3_season = %d\nd3_buffs = 0x%x\nd3_cheats = 0x%x\n", g_settings.d3_season, g_settings.d3_buffs,
+            g_settings.d3_cheats);
+    fprintf(f, "d3_loot = %d\nd3_move = %d\nd3_atk = %d\n", g_settings.d3_loot, g_settings.d3_move, g_settings.d3_atk);
+    fprintf(f, "d3_extras = 0x%x\n", g_settings.d3_extras);
+    fprintf(f, "d3_wide = %d\n", g_settings.d3_wide);
+    fprintf(f, "d3_item_level = %d\n", g_settings.d3_item_level);
+    // (the multipliers and the stash size: read since v1.3.2 but never written, so a choice made in the menu was gone with
+    // the next save - and they only apply after a restart)
+    fprintf(f, "d3_xp = %d\nd3_gold = %d\nd3_mats = %d\nd3_stash = %d\n", g_settings.d3_xp, g_settings.d3_gold,
+            g_settings.d3_mats, g_settings.d3_stash);
+    fprintf(f, "d3_dmg = %d\n", g_settings.d3_dmg);
+    fprintf(f, "d3_amiibo = %d\n", g_settings.d3_amiibo);
+    fprintf(f, "reverb = %d\n", g_settings.reverb);
+    fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
+    fprintf(f, "sound_mono = %d\n", g_settings.sound_mono);
+    fprintf(f, "show_fps = %d\n", g_settings.show_fps);
+    fprintf(f, "upscaler = %s\n", g_settings.upscaler_auto ? "auto" : g_settings.upscaler == UPSCALE_METALFX ? "metalfx" :
+                                   g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "bilinear");
+    fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : "off");
+    fprintf(f, "sharpen = %d\n", g_settings.sharpen);
+    fprintf(f, "hd_textures = %d\n", g_settings.hd_textures);
+    fprintf(f, "ps4_textures = %d\n", g_settings.ps4_textures);
+    fprintf(f, "texture_detail = %d\n", g_settings.d3_texdetail);
+    fprintf(f, "anisotropic = %d\n", g_settings.aniso);
+    fprintf(f, "gtao = %d\n", g_settings.gtao);
+    fprintf(f, "d3_look = %d\n", g_settings.d3_look);
+    fprintf(f, "d3_look_strength = %d\n", g_settings.d3_look_strength);
+    fprintf(f, "d3_vignette = %d\n", g_settings.d3_vignette);
+    fprintf(f, "d3_grain = %d\n", g_settings.d3_grain);
+    fprintf(f, "d3_fog = %d\n", g_settings.d3_fog);
+    fprintf(f, "d3_depth_lines = %d\n", g_settings.d3_depth_lines);
+    fprintf(f, "d3_shadows = %d\n", g_settings.d3_shadows);
+    fprintf(f, "d3_coop_effects = %d\n", g_settings.d3_coopfx);
+    fprintf(f, "d3_zoom = %d\n", g_settings.d3_zoom);
+    fprintf(f, "d3_text_size = %d\n", g_settings.d3_text_size);
+    fprintf(f, "frame_rate = %d\n", g_settings.frame_rate);
+    fprintf(f, "game_fxaa = %d\n", g_settings.game_fxaa);
+    fprintf(f, "resolution = %s\n", g_settings.res_auto ? "auto" : res_name(g_settings.res_mode));
+    fprintf(f, "inv_keys = %d\n", g_settings.inv_keys);
+    fprintf(f, "dpad_move = %d\n", g_settings.dpad_move);
+    fprintf(f, "key_stick_smooth = %d\n", g_settings.key_stick_smooth);
+    fprintf(f, "key_wheel_steps = %d\n", g_settings.key_wheel_steps);
+    fprintf(f, "d3_mouse = %d\n", g_settings.d3_mouse);
+    fprintf(f, "voice_language = %d\n", g_settings.voice_language);
+    fprintf(f, "rumble = %d\n", g_settings.rumble);
+    fprintf(f, "rumble_strength = %d\n", g_settings.rumble_strength);
+    fprintf(f, "stick_deadzone = %d\n", g_settings.stick_deadzone);
+    fprintf(f, "stick_sensitivity = %d\n", g_settings.stick_sens);
+    fprintf(f, "controller_light = %d\n", g_settings.controller_light);
+    fprintf(f, "background_input = %d\n", g_settings.bg_input);
+    fprintf(f, "move_360 = %d\nblur_removal = %d\nhide_hero_icon = %d\n", g_settings.move_360, g_settings.blur_removal,
+            g_settings.hide_hero_icon);
+    static const char *const prompts[] = {"auto", "nintendo", "xbox", "playstation", "keyboard"};
+    fprintf(f, "prompts = %s\n", prompts[g_settings.prompts >= 0 && g_settings.prompts <= PROMPTS_KEYBOARD ? g_settings.prompts : 0]);
+    fprintf(f, "menu_confirm = %s\n", g_settings.menu_confirm == MENU_CONFIRM_CONTROLLER ? "controller" : "game");
+    fprintf(f, "mirror_mode = %d\n", g_settings.mirror_mode);
+    fprintf(f, "language = %s\n", g_language_codes[g_settings.language > LANG_AUTO && g_settings.language < N_LANGUAGES
+                                                     ? g_settings.language : LANG_AUTO]);
+    fprintf(f, "tracker = %d\n", g_settings.tracker);
+    if (g_settings.tracker_filters >= 0) fprintf(f, "tracker_filters = %d\n", g_settings.tracker_filters);
+    fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);
+    fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
+    fprintf(f, "onedrive_kept = %d\n", g_settings.onedrive_kept);
+    static const char *const letters[] = {"off", "explored", "map"};
+    fprintf(f, "chaos_letters = %s\n", letters[g_settings.chaos_letters]);
+    fprintf(f, "cheat_hearts = %d\ncheat_ammo = %d\ncheat_rupees = %d\n", g_settings.cheat_hearts, g_settings.cheat_ammo,
+            g_settings.cheat_rupees);
+    fprintf(f, "cheat_hookshot = %d\n", g_settings.cheat_hookshot);
+    fprintf(f, "no_buff_drops = %d\n", g_settings.no_buff_drops);
+    fprintf(f, "diff_damage = %.2f\ndiff_ohko = %d\ndiff_hero = %d\n", g_settings.diff_damage, g_settings.diff_ohko,
+            g_settings.diff_hero);
+    fprintf(f, "walk_speed = %.2f\n", g_settings.walk_speed);
+    fprintf(f, "walk_speed_dungeons = %d\n", g_settings.walk_speed_dungeons);
+    fprintf(f, "timer_position = %s\n", g_settings.timer_pos == TIMER_POS_RIGHT ? "right" : "left");
+    fprintf(f, "timer = %d\nlivesplit = %d\nlivesplit_host = %s\n", g_settings.timer, g_settings.livesplit,
+            g_settings.livesplit_host);
+    static const struct { const char *key; const CosColour *c; } cols[] = {
+        {"tunic", &g_settings.tunic}, {"hearts", &g_settings.hearts}, {"hair", &g_settings.hair},
+        {"shield", &g_settings.shield}, {"skin", &g_settings.skin},
+        {"leaves", &g_settings.leaves}, {"grass", &g_settings.grass}, {"sand", &g_settings.sand}};
+    for (size_t i = 0; i < sizeof cols / sizeof *cols; i++) {
+        char v[16];
+        col_format(cols[i].c, v, sizeof v);
+        fprintf(f, "%s = %s\n", cols[i].key, v);
+    }
+    fprintf(f, "enemy_colours = %s\n", k_enemy_colour_keys[g_settings.enemy_colours]);
+    fprintf(f, "screen_filter = %s\n", k_screen_filter_keys[g_settings.screen_filter]);
+    bind_settings_save(f);
+    fprintf(f, "rando_seed = %s\n", g_settings.rando_seed);
+    if (g_settings.rando_options[0]) fprintf(f, "rando_options = %s\n", g_settings.rando_options);
+    fprintf(f, "coop_saves = %d\n", g_settings.d3_coop_saves);
+    fprintf(f, "lan_play = %d\n", g_settings.lan_play);
+    fprintf(f, "lan_vpn = %d\n", g_settings.lan_vpn);
+    if (g_settings.lan_peers[0]) fprintf(f, "lan_peers = %s\n", g_settings.lan_peers);
+    if (g_settings.lan_room[0]) fprintf(f, "lan_room = %s\n", g_settings.lan_room);
+    if (g_settings.player_name[0]) fprintf(f, "player_name = %s\n", g_settings.player_name);
+    bool ok = !ferror(f) && fflush(f) == 0;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) remove(path);
+    return ok;
+}

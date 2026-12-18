@@ -1,0 +1,1037 @@
+"""Unit and workspace regression tests for d3_version_static_check."""
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+
+from d3_version_static_check import (  # noqa: E402
+    BUILD_ID_BYTES,
+    CheckError,
+    NSO_BUILD_ID_FIELD_BYTES,
+    NSO_HEADER_BYTES,
+    EXPECTED_IDS,
+    check_main_nso,
+    check_sources,
+    parse_build_id_hex,
+    read_nso_build_id,
+)
+
+ROOT = TOOLS.parent
+
+
+def nso_header(build_id: bytes, magic: bytes = b"NSO0") -> bytes:
+    return magic + bytes(0x3C) + build_id + bytes(NSO_BUILD_ID_FIELD_BYTES - len(build_id))
+
+
+class NsoHeaderTests(unittest.TestCase):
+    def test_reads_twenty_byte_id_from_thirty_two_byte_field(self):
+        expected = bytes.fromhex(EXPECTED_IDS["d3_2_7_6"])
+        header = nso_header(expected)
+        self.assertEqual(len(header), NSO_HEADER_BYTES)
+        self.assertEqual(read_nso_build_id(header), expected)
+        self.assertEqual(len(read_nso_build_id(header)), BUILD_ID_BYTES)
+
+    def test_rejects_truncated_header(self):
+        with self.assertRaisesRegex(CheckError, "truncated NSO header"):
+            read_nso_build_id(nso_header(bytes(20))[:-1])
+
+    def test_rejects_wrong_magic(self):
+        with self.assertRaisesRegex(CheckError, "invalid NSO magic"):
+            read_nso_build_id(nso_header(bytes(20), magic=b"NOPE"))
+
+    def test_rejects_build_ids_with_wrong_hex_length(self):
+        valid = EXPECTED_IDS["d3_2_7_7"]
+        for invalid in (valid[:-1], valid + "0", "G" + valid[1:], ""):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(CheckError, "exactly 40"):
+                    parse_build_id_hex(invalid)
+
+    def test_local_nso_must_match_expected_id(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            main = Path(directory) / "main"
+            main.write_bytes(nso_header(bytes.fromhex(EXPECTED_IDS["d3_2_7_6"])))
+            self.assertIn("matched", check_main_nso(main, EXPECTED_IDS["d3_2_7_6"]))
+            with self.assertRaisesRegex(CheckError, "does not match"):
+                check_main_nso(main, EXPECTED_IDS["d3_2_7_7"])
+
+
+class WorkspaceChecks(unittest.TestCase):
+    def test_checked_in_sources_pass_static_regressions(self):
+        results = check_sources(ROOT)
+        self.assertEqual(len(results), 3)
+
+    def test_local_exefs_mains_match_registered_ids_when_available(self):
+        parent = ROOT.parent
+        candidates = (
+            (parent / "2.7.6-exefs" / "main", EXPECTED_IDS["d3_2_7_6"]),
+            (parent / "2.7.7-exefs" / "main", EXPECTED_IDS["d3_2_7_7"]),
+        )
+        present = [(path, bid) for path, bid in candidates if path.is_file()]
+        if not present:
+            self.skipTest("local ExeFS main files are not available")
+        for path, bid in present:
+            with self.subTest(path=path):
+                check_main_nso(path, bid)
+
+
+class D3MouseRoutingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = (ROOT / "runtime/hle/d3_mouse.c").read_text(encoding="utf-8")
+        cls.verified = json.loads((ROOT / "ida_verified_mouse_276.json").read_text(encoding="utf-8"))
+        cls.mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+
+    def test_all_mouse_enum_entries_match_both_mapping_reports(self):
+        enum = re.search(r"enum\s*\{(?P<body>.*?)\n\};", self.source, re.S)
+        self.assertIsNotNone(enum, "d3_mouse guest function enum not found")
+        functions = dict(re.findall(r"\b(F_\w+)\s*=\s*(0x[0-9a-fA-F]+)", enum.group("body")))
+        verified = {entry["name"]: entry for entry in self.verified["entries"]}
+        self.assertEqual(set(functions), set(verified), "enum and IDA supplemental mapping names differ")
+
+        original = {}
+        for entry in self.mapping["entries"]:
+            address = entry.get("address_277")
+            if address in {value.lower() for value in functions.values()}:
+                original.setdefault(address.lower(), []).append(entry)
+        self.assertEqual(len(functions), 10, "expected ten routed d3_mouse guest functions")
+        for name, fn277_text in functions.items():
+            with self.subTest(function=name):
+                fn277 = int(fn277_text, 16)
+                verified_entry = verified[name]
+                self.assertEqual(int(verified_entry["address_277"], 16), fn277)
+                self.assertLess(fn277, 0x7000000000, "277 value must be a main-module offset, not an absolute VA")
+                fn276 = int(verified_entry["address_276"], 16)
+                self.assertLess(fn276, 0x7000000000, "276 value must be a main-module offset, not an absolute VA")
+                matches = original.get(fn277_text.lower(), [])
+                self.assertEqual(len(matches), 1, "original addr map must contain one row for each guest function")
+                self.assertEqual(matches[0].get("confidence_status"), "unique")
+                self.assertEqual(int(matches[0]["address_276"], 16), fn276)
+
+    def test_native_inflate_fast_mapping_has_exact_reference_crosscheck(self):
+        rows = [entry for entry in self.mapping["entries"] if entry.get("address_277", "").lower() == "0x12590"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["address_276"].lower(), "0x12590")
+        self.assertEqual(row["confidence_status"], "unique")
+        self.assertEqual(row["match_method"], "exact")
+        self.assertTrue(any(
+            "[OK/exact] inflate_fast" in check.get("name", "") and int(check["offset_276"]) == 0x12590
+            for check in row["cross_checks"]["d3_pc_test"]
+        ))
+
+    def test_ui_sound_hook_mappings_are_exact_and_cross_checked(self):
+        expected = {
+            "0x4e5f50": ("0x4e5e50", "ui_sound_seen"),
+            "0x315e20": ("0x315e10", "ui_play_seen"),
+        }
+        for source, (target, name) in expected.items():
+            rows = [entry for entry in self.mapping["entries"] if entry.get("address_277", "").lower() == source]
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["address_276"].lower(), target)
+            self.assertEqual(row["confidence_status"], "unique")
+            self.assertEqual(row["match_method"], "exact")
+            self.assertTrue(any(f"[OK/exact] {name}" in check.get("name", "") for check in row["cross_checks"]["d3_pc_test"]))
+
+    def test_offline_season_entry_hooks_are_mapped_and_cross_checked(self):
+        expected = {
+            "0x56b10": ("0x56b10", "IsSignedInOnline"),
+            "0x1bf5f0": ("0x1bf5f0", "ValidateHeroParty"),
+            "0x1bd140": ("0x1bd140", "SetGameParamsHero"),
+            "0x351ccc": ("0x351cbc", "SeasonConfirmCb"),
+        }
+        for address, (target, reference_name) in expected.items():
+            rows = [entry for entry in self.mapping["entries"] if entry.get("address_277", "").lower() == address]
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["address_276"].lower(), target)
+            self.assertEqual(row["confidence_status"], "unique")
+            self.assertEqual(row["match_method"], "exact")
+            self.assertTrue(any(
+                f"[OK/exact] {reference_name}" in check.get("name", "")
+                for check in row["cross_checks"]["d3_pc_test"]
+            ))
+            if address == "0x1bd140":
+                self.assertTrue(any(
+                    check.get("name") == "patch_dynamic_seasonal_05_movz" and
+                    check.get("source") == "offsets_patch_only.inl" and
+                    int(check.get("line", -1)) == 113
+                    for check in row["cross_checks"]["d3hack"]
+                ))
+            if address == "0x351ccc":
+                self.assertTrue(any(
+                    check.get("name") == "patch_dynamic_seasonal_03_movz" and
+                    check.get("source") == "offsets_patch_only.inl" and
+                    int(check.get("line", -1)) == 111
+                    for check in row["cross_checks"]["d3hack"]
+                ))
+
+    def test_world_step_mapping_has_exact_reference_crosscheck(self):
+        rows = [entry for entry in self.mapping["entries"] if entry.get("address_277", "").lower() == "0x7b7620"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["address_276"].lower(), "0x7b7520")
+        self.assertEqual(row["confidence_status"], "unique")
+        self.assertEqual(row["match_method"], "exact")
+        self.assertTrue(any(
+            "[OK/exact] world_step" in check.get("name", "") and int(check["offset_276"]) == 0x7b7520
+            for check in row["cross_checks"]["d3_pc_test"]
+        ))
+
+    def test_router_covers_all_functions_and_preserves_277_fallback(self):
+        router = re.search(r"static\s+uint32_t\s+mouse_game_fn\s*\(.*?\n\}", self.source, re.S)
+        self.assertIsNotNone(router, "mouse_game_fn router not found")
+        body = router.group(0)
+        self.assertRegex(body, r"if\s*\(\s*!game_is_d3_276\(\)\s*\)\s*return\s+fn277\s*;")
+        self.assertRegex(body, r"default\s*:\s*return\s+0\s*;")
+        cases = dict(re.findall(r"case\s+(F_\w+)\s*:\s*return\s+(0x[0-9a-fA-F]+)\s*;", body))
+        verified = {entry["name"]: entry for entry in self.verified["entries"]}
+        self.assertEqual(set(cases), set(verified), "router must cover each verified guest function exactly once")
+        for name, value in cases.items():
+            with self.subTest(function=name):
+                self.assertEqual(int(value, 16), int(verified[name]["address_276"], 16))
+                self.assertLess(int(value, 16), 0x7000000000, "router returns must be offsets, not based VAs")
+
+    def test_every_guest_call_goes_through_mouse_router(self):
+        calls = re.findall(r"\bguest_call\s*\(\s*c\s*,([^;]*?)\)\s*;", self.source, re.S)
+        self.assertEqual(len(calls), 2, "expected gcall helper plus the ring direct call")
+        self.assertTrue(all("MAIN + target" in call for call in calls), calls)
+        self.assertRegex(self.source, r"uint32_t\s+target\s*=\s*mouse_game_fn\(fn\);")
+        self.assertRegex(self.source, r"uint32_t\s+target\s*=\s*mouse_game_fn\(F_RING_SELECT\);")
+        self.assertIn("if (!target) return 0;", self.source)
+
+    def test_mapping_reports_declare_offsets_not_file_addresses(self):
+        self.assertIn("main-module runtime offsets", self.mapping["address_basis"])
+        self.assertEqual(self.verified["analysis_base"], "0x7100000000")
+        self.assertEqual(self.mapping["source"]["text_mem_offset"], "0x0")
+        self.assertEqual(self.mapping["target"]["text_mem_offset"], "0x0")
+        self.assertNotEqual(self.mapping["source"]["text_file_offset"], self.mapping["source"]["text_mem_offset"])
+
+
+class D3SeasonPatch276Tests(unittest.TestCase):
+    def setUp(self):
+        import d3_gen_patch_276
+        d3_gen_patch_276._applied = False
+        d3_gen_patch_276._season_entries_applied = set()
+        d3_gen_patch_276._season_init_applied = False
+        d3_gen_patch_276._season_created_applied = False
+        d3_gen_patch_276._season_confirm_applied = False
+        d3_gen_patch_276._season_drop2_applied = False
+        d3_gen_patch_276._game_common_gate_applied = False
+        d3_gen_patch_276._season_service_applied = set()
+        d3_gen_patch_276._instant_enchant_applied = False
+        d3_gen_patch_276._menu_applied = False
+        d3_gen_patch_276._menu_label_applied = False
+        d3_gen_patch_276._menu_button_applied = False
+        d3_gen_patch_276._options_tabs_applied = set()
+        d3_gen_patch_276._online_status_applied = set()
+        d3_gen_patch_276._map_hints_applied = 0
+        d3_gen_patch_276._inflate_applied = False
+        d3_gen_patch_276._inflate_check_applied = False
+        d3_gen_patch_276._tick_applied = False
+        d3_gen_patch_276._ui_sound_applied = False
+        d3_gen_patch_276._ui_play_applied = False
+        self.patcher = d3_gen_patch_276
+
+    def test_offline_season_initialized_gate_wraps_original_instruction(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_700005ff00(Cpu *c) {\n'
+            f'{self.patcher.SEASON_INIT_LABEL}\n'
+            '    c->x[0] = (uint32_t)c->x[8] & 1;\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_000.c", source)
+        self.assertIn("if (d3_mods_season() > 0) { c->x[0] = 1; } else {", patched)
+        self.assertIn("    c->x[0] = (uint32_t)c->x[8] & 1;", patched)
+        self.assertIn(self.patcher.SEASON_INIT_TAG, patched)
+        self.assertTrue(self.patcher._season_init_applied)
+        self.assertIn(self.patcher.SEASON_DECL, patched)
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher.check_applied()
+
+    def test_offline_season_initialized_gate_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        with self.assertRaisesRegex(SystemExit, "offline-season initialization target was not found"):
+            self.patcher.check_applied()
+
+    def test_offline_season_created_gate_wraps_original_instruction(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_70001bd140(Cpu *c) {\n'
+            f'{self.patcher.SEASON_CREATED_LABEL}\n'
+            '    c->x[21] = (uint64_t)(v);\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_070.c", source)
+        self.assertIn("int season_ = d3_mods_season(); if (season_ > 0)", patched)
+        self.assertIn("c->x[21] = (uint32_t)season_;", patched)
+        self.assertIn("    c->x[21] = (uint64_t)(v);", patched)
+        self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
+        self.assertTrue(self.patcher._season_created_applied)
+        self.assertIn(self.patcher.SEASON_DECL, patched)
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher.check_applied()
+
+    def test_offline_season_created_gate_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = False
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        with self.assertRaisesRegex(SystemExit, "SetGameParamsForHero season-created target was not found"):
+            self.patcher.check_applied()
+
+    def test_offline_season_created_gate_requires_single_instruction_anchor(self):
+        missing_instruction = (
+            '#include "cpu.h"\n'
+            'void f_70001bd140(Cpu *c) {\n'
+            f'{self.patcher.SEASON_CREATED_LABEL}\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "season-created instruction is missing"):
+            self.patcher.apply_text("main_070.c", missing_instruction)
+        duplicate_label = (
+            '#include "cpu.h"\n'
+            'void f_70001bd140(Cpu *c) {\n'
+            f'{self.patcher.SEASON_CREATED_LABEL}\n'
+            '    c->x[21] = 0;\n'
+            f'{self.patcher.SEASON_CREATED_LABEL}\n'
+            '    c->x[21] = 0;\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "season-created label is ambiguous"):
+            self.patcher.apply_text("main_070.c", duplicate_label)
+
+    def test_offline_season_confirm_callback_uses_runtime_override(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000351cb0(Cpu *c) {\n'
+            '    FN_ENTER(0x7000351cb0ull);\n'
+            '    if (COND_NE(c)) { goto L_7000351cec; }\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_117.c", source)
+        self.assertIn("if (!d3_mods_season_confirm(c) && COND_NE(c)) { goto L_7000351cec; }", patched)
+        self.assertIn(self.patcher.SEASON_CONFIRM_TAG, patched)
+        self.assertIn(self.patcher.SEASON_CONFIRM_DECL, patched)
+        self.assertTrue(self.patcher._season_confirm_applied)
+
+    def test_offline_season_confirm_callback_requires_exact_condition(self):
+        wrong = (
+            '#include "cpu.h"\n'
+            'void f_7000351cb0(Cpu *c) {\n'
+            '    if (COND_EQ(c)) { goto L_7000351cec; }\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "season-confirmation condition is missing or ambiguous"):
+            self.patcher.apply_text("main_117.c", wrong)
+
+    def test_offline_season_confirm_callback_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = False
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        with self.assertRaisesRegex(SystemExit, "hero season-confirmation target was not found"):
+            self.patcher.check_applied()
+
+    def test_offline_season_drop_unlock2_inserts_guard_and_preserves_helper(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000897800(Cpu *c) {\n'
+            f'{self.patcher.SEASON_DROP2_ANCHOR}'
+            f'{self.patcher.SEASON_DROP2_TARGET}\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_drop2.c", source)
+        self.assertIn("if (d3_mods_season() > 0) { c->x[0] = 1; goto L_70008978f4; }", patched)
+        self.assertIn(self.patcher.SEASON_DROP2_ANCHOR, patched)
+        self.assertIn(self.patcher.SEASON_DROP2_TAG, patched)
+        self.assertIn(self.patcher.SEASON_DECL, patched)
+        self.assertTrue(self.patcher._season_drop2_applied)
+
+    def test_offline_season_drop_unlock2_rejects_cross_function_target(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000897800(Cpu *c) {\n'
+            f'{self.patcher.SEASON_DROP2_ANCHOR}'
+            '}\n'
+            'void f_70008978f4(Cpu *c) {\n'
+            f'{self.patcher.SEASON_DROP2_TARGET}\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "same generated function"):
+            self.patcher.apply_text("main_drop2.c", source)
+
+    def test_offline_season_drop_unlock2_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = False
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        with self.assertRaisesRegex(SystemExit, "SeasonDropUnlock2 target was not found"):
+            self.patcher.check_applied()
+
+    def test_game_common_data_seasonal_gate_skips_original_condition_when_active(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_70004cac00(Cpu *c) {\n'
+            f'{self.patcher.GAME_COMMON_GATE_LABEL}\n'
+            '    if (COND_TBZ(c, 0x12)) { goto L_70004caccC; }\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_common.c", source)
+        self.assertIn("if (d3_mods_season() <= 0)", patched)
+        self.assertIn("    if (COND_TBZ(c, 0x12)) { goto L_70004caccC; }", patched)
+        self.assertIn(self.patcher.GAME_COMMON_GATE_TAG, patched)
+        self.assertIn(self.patcher.SEASON_DECL, patched)
+        self.assertTrue(self.patcher._game_common_gate_applied)
+
+    def test_game_common_data_seasonal_gate_requires_following_instruction(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_70004cac00(Cpu *c) {\n'
+            f'{self.patcher.GAME_COMMON_GATE_LABEL}\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "GameCommonData seasonal gate instruction is missing"):
+            self.patcher.apply_text("main_common.c", source)
+
+    def test_game_common_data_seasonal_gate_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = False
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        with self.assertRaisesRegex(SystemExit, "GameCommonData seasonal gate target was not found"):
+            self.patcher.check_applied()
+
+    def test_offline_season_service_queries_override_state_and_number(self):
+        for hook_id, entry, insertion, tag in self.patcher.SEASON_SERVICE_PATCHES:
+            source = '#include "cpu.h"\n' + entry + '\n    FN_ENTER(0x700072df90ull);\n    return;\n}\n'
+            patched = self.patcher.apply_text(f"main_season_service_{hook_id}.c", source)
+            self.assertIn(insertion.strip(), patched)
+            self.assertIn(tag, patched)
+        self.assertEqual(self.patcher._season_service_applied, {1, 2})
+        self.assertIn(self.patcher.SEASON_DECL, patched)
+
+    def test_offline_season_service_queries_require_both_targets(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1}
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        with self.assertRaisesRegex(SystemExit, r"season service target\(s\) \[2\]"):
+            self.patcher.check_applied()
+
+    def test_instant_enchant_variant_has_exact_original_and_replacement_words(self):
+        self.assertEqual(self.patcher.D3_VARIANT_SITES, {0x1DCFA4: (0x1101E108, (0x11000508,))})
+        self.patcher.note_variant_applied(0x1DCFA4)
+        self.assertTrue(self.patcher._instant_enchant_applied)
+        with self.assertRaisesRegex(SystemExit, "rendered more than once"):
+            self.patcher.note_variant_applied(0x1DCFA4)
+
+    def test_instant_enchant_variant_rejects_unexpected_site(self):
+        with self.assertRaisesRegex(SystemExit, "unexpected instruction-variant site"):
+            self.patcher.note_variant_applied(0x40FA20)
+
+    def test_instant_enchant_variant_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = False
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        with self.assertRaisesRegex(SystemExit, "instant-enchant instruction-variant target was not rendered"):
+            self.patcher.check_applied()
+
+    def test_menu_visibility_patch_inserts_runtime_override_and_declaration(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_700035bf80(Cpu *c) {\n'
+            '    FN_ENTER(0x700035bf80ull);\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_000.c", source)
+        self.assertIn("d3_menu_hidden((uint32_t)c->x[0], (uint32_t)c->x[1])", patched)
+        self.assertIn("if (h_) { c->x[0] = h_ == 2; return; }", patched)
+        self.assertEqual(patched.count(self.patcher.MENU_TAG), 1)
+        self.assertIn(self.patcher.MENU_DECL, patched)
+        self.patcher._applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_menu_label_patch_maps_entry_id_and_declares_runtime_api(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_700035bbe0(Cpu *c) {\n'
+            '    FN_ENTER(0x700035bbe0ull);\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_000.c", source)
+        self.assertIn("d3_menu_label_id((uint32_t)c->x[0])", patched)
+        self.assertEqual(patched.count(self.patcher.MENU_LABEL_TAG), 1)
+        self.assertIn(self.patcher.MENU_LABEL_DECL, patched)
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_menu_label_patch_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        with self.assertRaisesRegex(SystemExit, "menu label target was not found"):
+            self.patcher.check_applied()
+
+    def test_menu_button_patch_inserts_redirect_and_checks_same_function_label(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000361780(Cpu *c) {\n'
+            '    FN_ENTER(0x7000361780ull);\n'
+            f'{self.patcher.MENU_BUTTON_ANCHOR}'
+            f'{self.patcher.MENU_BUTTON_TARGET}\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_000.c", source)
+        self.assertIn("d3_pc_settings_entry((uint32_t)c->x[8])", patched)
+        self.assertIn("if (r_ < 0) goto L_70003617a4;", patched)
+        self.assertIn(self.patcher.MENU_BUTTON_DECL, patched)
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_menu_button_patch_rejects_cross_function_target(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000361780(Cpu *c) {\n'
+            f'{self.patcher.MENU_BUTTON_ANCHOR}'
+            '}\n'
+            'void f_70003617a4(Cpu *c) {\n'
+            f'{self.patcher.MENU_BUTTON_TARGET}\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "same generated function"):
+            self.patcher.apply_text("main_000.c", source)
+
+    def test_options_tab_hooks_guard_multiplayer_and_privacy(self):
+        for tab_id, (anchor, replacement) in enumerate(self.patcher.OPTIONS_TAB_PATCHES, start=1):
+            source = '#include "cpu.h"\nvoid f_700020e200(Cpu *c) {\n' + anchor + '}\n'
+            patched = self.patcher.apply_text(f"main_options_{tab_id}.c", source)
+            self.assertIn(replacement.strip(), patched)
+            self.assertIn(self.patcher.OPTIONS_DECL, patched)
+        self.assertEqual(self.patcher._options_tabs_applied, {1, 2})
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_options_tab_hooks_require_both_sites(self):
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1}
+        with self.assertRaisesRegex(SystemExit, r"options tab target.*\[2\]"):
+            self.patcher.check_applied()
+
+    def test_map_hint_patch_is_limited_to_verified_handler_and_four_calls(self):
+        calls = "".join(
+            f"    c->x[30] = 0x70003e{ret:04x}ull; f_70001bb550(c);\n"
+            for ret in (0x747c, 0x74b0, 0x74e4, 0x7518)
+        )
+        source = '#include "cpu.h"\n' + self.patcher.MAP_HINT_ENTRY + "\n" + calls + "}\n"
+        patched = self.patcher.apply_text("main_map.c", source)
+        self.assertEqual(patched.count(self.patcher.MAP_HINT_TAG), 4)
+        self.assertIn("if (d3_map_zoom_hints())", patched)
+        self.assertIn(self.patcher.MAP_HINT_DECL, patched)
+        self.assertEqual(self.patcher._map_hints_applied, 4)
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_map_hint_patch_refuses_incomplete_call_site_set(self):
+        source = (
+            '#include "cpu.h"\n' + self.patcher.MAP_HINT_ENTRY + "\n"
+            + "    c->x[30] = 0x70003e747cull; f_70001bb550(c);\n}\n"
+        )
+        with self.assertRaisesRegex(SystemExit, "expected four map-hint helper calls, found 1"):
+            self.patcher.apply_text("main_map.c", source)
+
+    def test_native_inflate_fast_entry_and_check_hooks(self):
+        entry = '#include "cpu.h"\n' + self.patcher.INFLATE_ENTRY + '    return;\n}\n'
+        patched_entry = self.patcher.apply_text("main_inflate.c", entry)
+        self.assertIn("if (d3_inflate_fast(c)) return;", patched_entry)
+        self.assertIn(self.patcher.INFLATE_DECL, patched_entry)
+        check_source = (
+            '#include "cpu.h"\nvoid f_7000012d00(Cpu *c) {\n'
+            + self.patcher.INFLATE_CHECK_ANCHOR + '}\n'
+        )
+        patched_check = self.patcher.apply_text("main_inflate.c", check_source)
+        self.assertIn("d3_inflate_check(c);", patched_check)
+        self.assertEqual(patched_check.count(self.patcher.INFLATE_CHECK_TAG), 1)
+        self.assertTrue(self.patcher._inflate_applied)
+        self.assertTrue(self.patcher._inflate_check_applied)
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher.check_applied()
+
+    def test_native_inflate_hooks_require_both_reference_sites(self):
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        with self.assertRaisesRegex(SystemExit, "native inflate_fast target was not found"):
+            self.patcher.check_applied()
+
+    def test_ui_sound_observation_hooks_capture_id_and_origin(self):
+        sound_source = '#include "cpu.h"\n' + self.patcher.UI_SOUND_ENTRY + '    return;\n}\n'
+        play_source = '#include "cpu.h"\n' + self.patcher.UI_PLAY_ENTRY + '    return;\n}\n'
+        patched_sound = self.patcher.apply_text("main_ui_sound.c", sound_source)
+        patched_play = self.patcher.apply_text("main_ui_play.c", play_source)
+        self.assertIn("d3_ui_sound_seen((uint32_t)c->x[0]);", patched_sound)
+        self.assertIn("d3_ui_play_seen((uint32_t)c->x[0], c->x[30]);", patched_play)
+        self.assertIn(self.patcher.UI_SOUND_DECL, patched_sound)
+        self.assertIn(self.patcher.UI_PLAY_DECL, patched_play)
+        self.assertTrue(self.patcher._ui_sound_applied)
+        self.assertTrue(self.patcher._ui_play_applied)
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_world_step_tick_hook_inserts_runtime_marker(self):
+        source = '#include "cpu.h"\n' + self.patcher.TICK_ENTRY + '    return;\n}\n'
+        patched = self.patcher.apply_text("main_world.c", source)
+        self.assertIn("d3_tick_mark();", patched)
+        self.assertIn(self.patcher.TICK_DECL, patched)
+        self.assertEqual(patched.count(self.patcher.TICK_TAG), 1)
+        self.assertTrue(self.patcher._tick_applied)
+
+    def test_world_step_hook_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        with self.assertRaisesRegex(SystemExit, "world-step target was not found"):
+            self.patcher.check_applied()
+
+    def test_online_status_hooks_replace_all_six_reference_sites(self):
+        for site_id, (anchor, replacement) in enumerate(self.patcher.ONLINE_STATUS_PATCHES, start=1):
+            source = '#include "cpu.h"\nvoid f_7000360000(Cpu *c) {\n' + anchor + '}\n'
+            patched = self.patcher.apply_text(f"main_status_{site_id}.c", source)
+            self.assertIn(replacement, patched)
+            self.assertIn(self.patcher.ONLINE_STATUS_DECL, patched)
+        self.assertEqual(self.patcher._online_status_applied, set(range(1, 7)))
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_online_status_hooks_require_all_reference_sites(self):
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 6))
+        with self.assertRaisesRegex(SystemExit, r"online status target\(s\) \[6\]"):
+            self.patcher.check_applied()
+
+    def test_menu_patch_requires_full_generation_coverage(self):
+        self.patcher._applied = True
+        with self.assertRaisesRegex(SystemExit, "menu visibility target was not found"):
+            self.patcher.check_applied()
+
+    def test_offline_season_patch_uses_target_label_in_same_generated_function(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000492ef0(Cpu *c) {\n'
+            '    FN_ENTER(0x7000492ef0ull);\n'
+            'L_7000492ef0:;\n'
+            '    c->x[30] = 0x7000492ef4ull; f_70004c64b0(c);\n'
+            'L_7000492f04:;\n'
+            '    return;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_000.c", source)
+        self.assertIn("if (d3_mods_season() > 0) { goto L_7000492f04; }", patched)
+        self.assertEqual(patched.count(self.patcher.TAG), 1)
+        self.assertIn(self.patcher.SEASON_DECL, patched)
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_offline_season_entry_hooks_short_circuit_only_with_season_configured(self):
+        for hook_id, entry, insertion, tag in self.patcher.SEASON_ENTRY_PATCHES:
+            source = '#include "cpu.h"\n' + entry + '    return;\n}\n'
+            patched = self.patcher.apply_text(f"main_season_{hook_id}.c", source)
+            self.assertIn(insertion, patched)
+            self.assertEqual(patched.count(tag), 1)
+            self.assertIn(self.patcher.SEASON_DECL, patched)
+        self.assertEqual(self.patcher._season_entries_applied, {1, 2})
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher.check_applied()
+
+    def test_offline_season_entry_coverage_requires_both_hooks(self):
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1}
+        with self.assertRaisesRegex(SystemExit, r"offline-season entry hook\(s\) \[2\]"):
+            self.patcher.check_applied()
+
+    def test_patch_refuses_missing_or_cross_function_target_label(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000492ef0(Cpu *c) {\n'
+            'L_7000492ef0:;\n'
+            '}\n'
+            'void f_7000492f04(Cpu *c) {\n'
+            'L_7000492f04:;\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "same generated function"):
+            self.patcher.apply_text("main_000.c", source)
+
+    def test_patcher_requires_target_to_be_seen_for_full_generation(self):
+        with self.assertRaisesRegex(SystemExit, "target was not found"):
+            self.patcher.check_applied()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+

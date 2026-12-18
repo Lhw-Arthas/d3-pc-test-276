@@ -1,0 +1,650 @@
+"""Narrow, fail-closed patch set for Diablo III main 2.7.6.
+
+Only thirty narrowly verified patches are enabled here: two offline-season hero entry
+hooks, the season-initialized gate, the season-created value, the hero season-confirmation
+callback, the GameCommonData seasonal gate, season service/state queries, and the second
+SeasonDropUnlock check; SeasonDropUnlock;
+three main-menu hooks; Multiplayer/Privacy
+tab filters; six online-status display sites; four map-hint calls scoped to the corroborated
+`0x3E7250` handler; native zlib inflate-fast entry/check hooks; the world-step tick marker; and two
+UI-sound observation hooks. Each target is required during full generation; branch labels are
+validated in-function. This is not a wholesale reference-script port.
+"""
+import re
+
+BUILD_ID = "9B9E182991F3F5B5F21746646854FA803B6D39A5"
+SEASON_DECL = "int d3_mods_season(void);  /* d3_gen_patch_276.py */\n"
+SEASON_ENTRY_PATCHES = (
+    (
+        1,
+        "void f_7000056b10(Cpu *c) {\n    FN_ENTER(0x7000056b10ull);\n",
+        "    if (d3_mods_season() > 0) { c->x[0] = 1; return; }  /* d3_gen_patch_276.py: signed-in seasonal hero */\n",
+        "/* d3_gen_patch_276.py: signed-in seasonal hero */",
+    ),
+    (
+        2,
+        "void f_70001bf5f0(Cpu *c) {\n    FN_ENTER(0x70001bf5f0ull);\n",
+        "    if (d3_mods_season() > 0) { c->x[0] = 0; return; }  /* d3_gen_patch_276.py: validate seasonal hero */\n",
+        "/* d3_gen_patch_276.py: validate seasonal hero */",
+    ),
+)
+SEASON_INIT_LABEL = "L_700005ff0c:;"
+SEASON_INIT_TAG = "/* d3_gen_patch_276.py: season initialized */"
+SEASON_CREATED_LABEL = "L_70001bd140:;"
+SEASON_CREATED_TAG = "/* d3_gen_patch_276.py: season created */"
+SEASON_CONFIRM_ENTRY = "void f_7000351cb0(Cpu *c) {"
+SEASON_CONFIRM_ANCHOR = "    if (COND_NE(c)) { goto L_7000351cec; }\n"
+SEASON_CONFIRM_DECL = "int d3_mods_season_confirm(Cpu *c);  /* d3_gen_patch_276.py */\n"
+SEASON_CONFIRM_TAG = "/* d3_gen_patch_276.py: season confirmation */"
+SEASON_DROP2_ANCHOR = "    c->x[30] = 0x700089788cull; f_700050e700(c);\n"
+SEASON_DROP2_TARGET = "L_70008978f4:;"
+SEASON_DROP2_TAG = "/* d3_gen_patch_276.py: SeasonDropUnlock2 */"
+GAME_COMMON_GATE_LABEL = "L_70004cacb8:;"
+GAME_COMMON_GATE_TAG = "/* d3_gen_patch_276.py: GameCommonData seasonal gate */"
+D3_VARIANT_SITES = {
+    0x1DCFA4: (0x1101E108, (0x11000508,)),  # instant-enchant ADD W8, W8, #1 when the craft cheat is enabled
+}
+SEASON_SERVICE_PATCHES = (
+    (
+        1,
+        "void f_700072dfa0(Cpu *c) {",
+        "    if (d3_mods_season() > 0) { c->x[0] = 1; return; }  /* d3_gen_patch_276.py: season service state */\n",
+        "/* d3_gen_patch_276.py: season service state */",
+    ),
+    (
+        2,
+        "void f_700072df90(Cpu *c) {",
+        "    if (d3_mods_season() > 0) { c->x[0] = (uint32_t)d3_mods_season(); return; }  /* d3_gen_patch_276.py: season number */\n",
+        "/* d3_gen_patch_276.py: season number */",
+    ),
+)
+SOURCE_LABEL = "L_7000492ef0:;"
+TARGET_LABEL = "L_7000492f04:;"
+TAG = "/* d3_gen_patch_276.py: SeasonDropUnlock1 */"
+INSERT = f"    if (d3_mods_season() > 0) {{ goto {TARGET_LABEL.split(':', 1)[0]}; }}  {TAG}\n"
+MENU_SOURCE = "void f_700035bf80(Cpu *c) {"
+MENU_DECL = "int d3_menu_hidden(uint32_t menu, uint32_t id);  /* d3_gen_patch_276.py */\n"
+MENU_TAG = "/* d3_gen_patch_276.py: menu visibility */"
+MENU_INSERT = (
+    "    { int h_ = d3_menu_hidden((uint32_t)c->x[0], (uint32_t)c->x[1]); "
+    f"if (h_) {{ c->x[0] = h_ == 2; return; }} }}  {MENU_TAG}\n"
+)
+MENU_LABEL_SOURCE = "void f_700035bbe0(Cpu *c) {"
+MENU_LABEL_DECL = "uint32_t d3_menu_label_id(uint32_t id);  /* d3_gen_patch_276.py */\n"
+MENU_LABEL_TAG = "/* d3_gen_patch_276.py: menu label id */"
+MENU_LABEL_INSERT = f"    c->x[0] = d3_menu_label_id((uint32_t)c->x[0]);  {MENU_LABEL_TAG}\n"
+MENU_BUTTON_ANCHOR = (
+    "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n"
+    "L_700036181c:;\n"
+)
+MENU_BUTTON_TARGET = "L_70003617a4:;"
+MENU_BUTTON_DECL = "int d3_pc_settings_entry(uint32_t id);  /* d3_gen_patch_276.py */\n"
+MENU_BUTTON_TAG = "/* d3_gen_patch_276.py: menu button handler */"
+MENU_BUTTON_INSERT = (
+    "    { int r_ = d3_pc_settings_entry((uint32_t)c->x[8]); "
+    f"if (r_ < 0) goto {MENU_BUTTON_TARGET.split(':', 1)[0]}; c->x[8] = (uint32_t)r_; }}  {MENU_BUTTON_TAG}\n"
+)
+OPTIONS_DECL = "int d3_options_tab_shown(int which);  /* d3_gen_patch_276.py */\n"
+OPTIONS_TAB_PATCHES = (
+    (
+        "    c->x[30] = 0x700020e24cull; f_7000210450(c);\n",
+        "    if (d3_options_tab_shown(1)) { c->x[30] = 0x700020e24cull; f_7000210450(c); }  /* d3_gen_patch_276.py: multiplayer tab */\n",
+    ),
+    (
+        "    c->x[30] = 0x700020e26cull; f_7000210450(c);\n",
+        "    if (d3_options_tab_shown(2)) { c->x[30] = 0x700020e26cull; f_7000210450(c); }  /* d3_gen_patch_276.py: privacy tab */\n",
+    ),
+)
+ONLINE_STATUS_DECL = "int d3_online_status_shown(void);  /* d3_gen_patch_276.py */\n"
+ONLINE_STATUS_PATCHES = (
+    (
+        "    c->x[1] = (uint32_t)(0u | 0x1ull);\n    c->pc = c->x[8]; c->x[30] = 0x7000362798ull; rt_dispatch(c);\n",
+        "    c->x[1] = (uint32_t)(d3_online_status_shown());  /* d3_gen_patch_276.py */\n    c->pc = c->x[8]; c->x[30] = 0x7000362798ull; rt_dispatch(c);\n",
+    ),
+    (
+        "    c->x[1] = (uint32_t)(0u | 0x1ull);\n    c->pc = c->x[8]; c->x[30] = 0x70002212b8ull; rt_dispatch(c);\n",
+        "    c->x[1] = (uint32_t)(d3_online_status_shown());  /* d3_gen_patch_276.py */\n    c->pc = c->x[8]; c->x[30] = 0x70002212b8ull; rt_dispatch(c);\n",
+    ),
+    (
+        "    c->x[1] = (uint32_t)(0u | 0x1ull);\n    c->pc = c->x[8]; c->x[30] = 0x700036291cull; rt_dispatch(c);\n",
+        "    c->x[1] = (uint32_t)(d3_online_status_shown());  /* d3_gen_patch_276.py */\n    c->pc = c->x[8]; c->x[30] = 0x700036291cull; rt_dispatch(c);\n",
+    ),
+    (
+        "    c->x[1] = (uint32_t)(0u | 0x1ull);\n    c->pc = c->x[8]; c->x[30] = 0x7000362bfcull; rt_dispatch(c);\n",
+        "    c->x[1] = (uint32_t)(d3_online_status_shown());  /* d3_gen_patch_276.py */\n    c->pc = c->x[8]; c->x[30] = 0x7000362bfcull; rt_dispatch(c);\n",
+    ),
+    (
+        "    c->x[1] = (uint32_t)((uint32_t)c->x[19] & (uint32_t)c->x[8]);\n"
+        "    { uint64_t ea = c->x[0] + 0x0ull; uint64_t v = LD64(ea); c->x[8] = (uint64_t)(v); }\n"
+        "    { uint64_t ea = c->x[8] + 0x50ull; uint64_t v = LD64(ea); c->x[8] = (uint64_t)(v); }\n"
+        "    c->pc = c->x[8]; c->x[30] = 0x7000362c30ull; rt_dispatch(c);\n",
+        "    c->x[1] = (uint32_t)((uint32_t)c->x[19] & (uint32_t)c->x[8] & (uint32_t)d3_online_status_shown());  /* d3_gen_patch_276.py */\n"
+        "    { uint64_t ea = c->x[0] + 0x0ull; uint64_t v = LD64(ea); c->x[8] = (uint64_t)(v); }\n"
+        "    { uint64_t ea = c->x[8] + 0x50ull; uint64_t v = LD64(ea); c->x[8] = (uint64_t)(v); }\n"
+        "    c->pc = c->x[8]; c->x[30] = 0x7000362c30ull; rt_dispatch(c);\n",
+    ),
+    (
+        "    c->x[1] = (uint32_t)(0u | (uint32_t)c->x[20]);\n    c->pc = c->x[8]; c->x[30] = 0x70003605bcull; rt_dispatch(c);\n",
+        "    c->x[1] = (uint32_t)(0u | ((uint32_t)c->x[20] & (uint32_t)d3_online_status_shown()));  /* d3_gen_patch_276.py */\n"
+        "    c->pc = c->x[8]; c->x[30] = 0x70003605bcull; rt_dispatch(c);\n",
+    ),
+)
+MAP_HINT_ENTRY = "void f_70003e7250(Cpu *c) {"
+MAP_HINT_DECL = "int d3_map_zoom_hints(void);  /* d3_gen_patch_276.py */\n"
+MAP_HINT_TAG = "/* d3_gen_patch_276.py: map hint */"
+MAP_HINT_CALL = re.compile(
+    r"^(?P<indent>[ \t]*)c->x\[30\] = (?P<lr>0x[0-9a-fA-F]+ull); f_70001bb550\(c\);$",
+    re.MULTILINE,
+)
+INFLATE_ENTRY = "void f_7000012590(Cpu *c) {\n    FN_ENTER(0x7000012590ull);\n"
+INFLATE_DECL = "_Bool d3_inflate_fast(Cpu *c); void d3_inflate_check(Cpu *c);  /* d3_gen_patch_276.py */\n"
+INFLATE_TAG = "/* d3_gen_patch_276.py: native inflate_fast */"
+INFLATE_INSERT = f"    if (d3_inflate_fast(c)) return;  {INFLATE_TAG}\n"
+INFLATE_CHECK_ANCHOR = (
+    "    c->sp = (uint64_t)(c->sp + 0xa0ull);\n    return;\n    rt_udf(c, 0x7000012d48ull);\n"
+)
+INFLATE_CHECK_TAG = "/* d3_gen_patch_276.py: inflate check */"
+INFLATE_CHECK_INSERT = (
+    "    c->sp = (uint64_t)(c->sp + 0xa0ull);\n"
+    f"    d3_inflate_check(c);  {INFLATE_CHECK_TAG}\n"
+    "    return;\n    rt_udf(c, 0x7000012d48ull);\n"
+)
+TICK_ENTRY = "void f_70007b7520(Cpu *c) {\n    FN_ENTER(0x70007b7520ull);\n"
+TICK_DECL = "void d3_tick_mark(void);  /* d3_gen_patch_276.py */\n"
+TICK_TAG = "/* d3_gen_patch_276.py: world step */"
+TICK_INSERT = f"    d3_tick_mark();  {TICK_TAG}\n"
+UI_SOUND_ENTRY = "void f_70004e5e50(Cpu *c) {\n    FN_ENTER(0x70004e5e50ull);\n"
+UI_SOUND_DECL = "void d3_ui_sound_seen(uint32_t id);  /* d3_gen_patch_276.py */\n"
+UI_SOUND_TAG = "/* d3_gen_patch_276.py: ui sound id */"
+UI_SOUND_INSERT = f"    d3_ui_sound_seen((uint32_t)c->x[0]);  {UI_SOUND_TAG}\n"
+UI_PLAY_ENTRY = "void f_7000315e10(Cpu *c) {\n    FN_ENTER(0x7000315e10ull);\n"
+UI_PLAY_DECL = "void d3_ui_play_seen(uint32_t snd, uint64_t lr);  /* d3_gen_patch_276.py */\n"
+UI_PLAY_TAG = "/* d3_gen_patch_276.py: ui sound play */"
+UI_PLAY_INSERT = f"    d3_ui_play_seen((uint32_t)c->x[0], c->x[30]);  {UI_PLAY_TAG}\n"
+_applied = False
+_season_entries_applied = set()
+_season_init_applied = False
+_season_created_applied = False
+_season_confirm_applied = False
+_season_drop2_applied = False
+_game_common_gate_applied = False
+_season_service_applied = set()
+_instant_enchant_applied = False
+_menu_applied = False
+_menu_label_applied = False
+_menu_button_applied = False
+_options_tabs_applied = set()
+_online_status_applied = set()
+_map_hints_applied = 0
+_inflate_applied = False
+_inflate_check_applied = False
+_tick_applied = False
+_ui_sound_applied = False
+_ui_play_applied = False
+
+
+def note_variant_applied(offset: int) -> None:
+    """Record a 2.7.6 instruction variant rendered by the generator."""
+    global _instant_enchant_applied
+    if offset != 0x1DCFA4:
+        raise SystemExit(f"d3_gen_patch_276: unexpected instruction-variant site {offset:#x}")
+    if _instant_enchant_applied:
+        raise SystemExit("d3_gen_patch_276: instant-enchant instruction-variant site was rendered more than once")
+    _instant_enchant_applied = True
+
+
+def _function_region(text: str, position: int):
+    starts = list(re.finditer(r"^void f_[0-9a-fA-F]+\(Cpu \*c\) \{$", text, re.MULTILINE))
+    current = None
+    end = len(text)
+    for match in starts:
+        if match.start() <= position:
+            current = match.start()
+        elif current is not None:
+            end = match.start()
+            break
+    return (current, end) if current is not None else None
+
+
+def _validate_target(fn: str, text: str, position: int) -> None:
+    region = _function_region(text, position)
+    if region is None:
+        raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing {SOURCE_LABEL}")
+    start, end = region
+    if text.find(TARGET_LABEL, start, end) < 0:
+        raise SystemExit(
+            f"d3_gen_patch_276: {fn}: target {TARGET_LABEL} is not a label in the same generated function; "
+            "refusing to emit the SeasonDropUnlock branch"
+        )
+
+
+def apply_text(fn: str, text: str) -> str:
+    """Apply verified semantic patches to their generated C chunks."""
+    global _applied, _season_entries_applied, _season_init_applied, _season_created_applied, _season_confirm_applied, _season_drop2_applied, _game_common_gate_applied, _season_service_applied
+    global _menu_applied, _menu_label_applied, _menu_button_applied, _map_hints_applied
+    global _inflate_applied, _inflate_check_applied, _tick_applied, _ui_sound_applied, _ui_play_applied
+    if TAG in text:
+        _applied = True
+        position = text.find(TAG)
+        _validate_target(fn, text, position)
+    elif SOURCE_LABEL in text:
+        count = text.count(SOURCE_LABEL)
+        if count != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: {SOURCE_LABEL} appears {count} times")
+        position = text.find(SOURCE_LABEL)
+        _validate_target(fn, text, position)
+        text = text.replace(SOURCE_LABEL + "\n", SOURCE_LABEL + "\n" + INSERT, 1)
+        if SEASON_DECL not in text:
+            include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+            if include:
+                text = text[:include.end()] + SEASON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place runtime declaration after includes")
+        _applied = True
+
+    for hook_id, entry, insertion, tag in SEASON_ENTRY_PATCHES:
+        if tag in text:
+            _season_entries_applied.add(hook_id)
+            continue
+        if entry not in text:
+            continue
+        if text.count(entry) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season entry {hook_id} is ambiguous")
+        text = text.replace(entry, entry + insertion, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if SEASON_DECL not in text:
+            if include:
+                text = text[:include.end()] + SEASON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-entry declaration after includes")
+        _season_entries_applied.add(hook_id)
+
+    if SEASON_INIT_TAG in text:
+        _season_init_applied = True
+    elif SEASON_INIT_LABEL in text:
+        if text.count(SEASON_INIT_LABEL) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: seasonal initialization label is ambiguous")
+        position = text.find(SEASON_INIT_LABEL)
+        if _function_region(text, position) is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing seasonal initialization")
+        pattern = re.compile(re.escape(SEASON_INIT_LABEL) + r"\n(?P<indent>[ \t]+)(?P<statement>[^\n]+)\n")
+        match = pattern.search(text)
+        if match is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: seasonal initialization instruction is missing")
+        old = match.group(0)
+        new = (
+            f"{SEASON_INIT_LABEL}\n"
+            f"    if (d3_mods_season() > 0) {{ c->x[0] = 1; }} else {{\n"
+            f"{match.group('indent')}{match.group('statement')}\n"
+            f"    }}  {SEASON_INIT_TAG}\n"
+        )
+        text = text.replace(old, new, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if SEASON_DECL not in text:
+            if include:
+                text = text[:include.end()] + SEASON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-init declaration after includes")
+        _season_init_applied = True
+
+    if SEASON_CREATED_TAG in text:
+        _season_created_applied = True
+    elif SEASON_CREATED_LABEL in text:
+        if text.count(SEASON_CREATED_LABEL) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season-created label is ambiguous")
+        position = text.find(SEASON_CREATED_LABEL)
+        if _function_region(text, position) is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season-created label")
+        pattern = re.compile(re.escape(SEASON_CREATED_LABEL) + r"\n(?P<indent>[ \t]+)(?P<statement>[^\n]+)\n")
+        match = pattern.search(text)
+        if match is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season-created instruction is missing")
+        old = match.group(0)
+        new = (
+            f"{SEASON_CREATED_LABEL}\n"
+            f"    {{ int season_ = d3_mods_season(); if (season_ > 0) {{ c->x[21] = (uint32_t)season_; }} else {{\n"
+            f"{match.group('indent')}{match.group('statement')}\n"
+            f"    }} }}  {SEASON_CREATED_TAG}\n"
+        )
+        text = text.replace(old, new, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if SEASON_DECL not in text:
+            if include:
+                text = text[:include.end()] + SEASON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-created declaration after includes")
+        _season_created_applied = True
+
+    if SEASON_CONFIRM_TAG in text:
+        _season_confirm_applied = True
+    elif SEASON_CONFIRM_ENTRY in text:
+        if text.count(SEASON_CONFIRM_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season-confirmation entry is ambiguous")
+        position = text.find(SEASON_CONFIRM_ENTRY)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season-confirmation entry")
+        start, end = region
+        anchor_count = text[start:end].count(SEASON_CONFIRM_ANCHOR)
+        if anchor_count != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season-confirmation condition is missing or ambiguous")
+        replacement = (
+            "    if (!d3_mods_season_confirm(c) && COND_NE(c)) { goto L_7000351cec; }  "
+            f"{SEASON_CONFIRM_TAG}\n"
+        )
+        text = text[:start] + text[start:end].replace(SEASON_CONFIRM_ANCHOR, replacement, 1) + text[end:]
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if SEASON_CONFIRM_DECL not in text:
+            if include:
+                text = text[:include.end()] + SEASON_CONFIRM_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-confirmation declaration after includes")
+        _season_confirm_applied = True
+
+    if SEASON_DROP2_TAG in text:
+        _season_drop2_applied = True
+    elif SEASON_DROP2_ANCHOR in text:
+        if text.count(SEASON_DROP2_ANCHOR) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: SeasonDropUnlock2 anchor is ambiguous")
+        position = text.find(SEASON_DROP2_ANCHOR)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing SeasonDropUnlock2")
+        start, end = region
+        if text.find(SEASON_DROP2_TARGET, start, end) < 0:
+            raise SystemExit(
+                f"d3_gen_patch_276: {fn}: SeasonDropUnlock2 target {SEASON_DROP2_TARGET} is not in the same generated function"
+            )
+        insertion = (
+            "    if (d3_mods_season() > 0) { c->x[0] = 1; goto L_70008978f4; }  "
+            f"{SEASON_DROP2_TAG}\n"
+        )
+        text = text[:position] + insertion + text[position:]
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if SEASON_DECL not in text:
+            if include:
+                text = text[:include.end()] + SEASON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place SeasonDropUnlock2 declaration after includes")
+        _season_drop2_applied = True
+
+    if GAME_COMMON_GATE_TAG in text:
+        _game_common_gate_applied = True
+    elif GAME_COMMON_GATE_LABEL in text:
+        if text.count(GAME_COMMON_GATE_LABEL) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal gate label is ambiguous")
+        position = text.find(GAME_COMMON_GATE_LABEL)
+        if _function_region(text, position) is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing GameCommonData seasonal gate")
+        pattern = re.compile(re.escape(GAME_COMMON_GATE_LABEL) + r"\n(?P<indent>[ \t]+)(?P<statement>[^\n]+)\n")
+        match = pattern.search(text)
+        if match is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal gate instruction is missing")
+        old = match.group(0)
+        new = (
+            f"{GAME_COMMON_GATE_LABEL}\n"
+            f"    if (d3_mods_season() <= 0) {{\n"
+            f"{match.group('indent')}{match.group('statement')}\n"
+            f"    }}  {GAME_COMMON_GATE_TAG}\n"
+        )
+        text = text.replace(old, new, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if SEASON_DECL not in text:
+            if include:
+                text = text[:include.end()] + SEASON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place GameCommonData gate declaration after includes")
+        _game_common_gate_applied = True
+
+    for hook_id, entry, insertion, tag in SEASON_SERVICE_PATCHES:
+        if tag in text:
+            _season_service_applied.add(hook_id)
+            continue
+        if entry not in text:
+            continue
+        if text.count(entry) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: season service hook {hook_id} is ambiguous")
+        text = text.replace(entry, entry + insertion, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if SEASON_DECL not in text:
+            if include:
+                text = text[:include.end()] + SEASON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season service declaration after includes")
+        _season_service_applied.add(hook_id)
+
+    if MENU_TAG in text:
+        _menu_applied = True
+    elif MENU_SOURCE in text:
+        if text.count(MENU_SOURCE) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: expected one {MENU_SOURCE!r} entry")
+        anchor_end = text.find("\n", text.find(MENU_SOURCE))
+        if anchor_end < 0:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: malformed menu visibility function entry")
+        text = text[:anchor_end + 1] + MENU_INSERT + text[anchor_end + 1:]
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if MENU_DECL not in text:
+            if include:
+                text = text[:include.end()] + MENU_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place menu runtime declaration after includes")
+        _menu_applied = True
+
+    if MENU_LABEL_TAG in text:
+        _menu_label_applied = True
+    elif MENU_LABEL_SOURCE in text:
+        if text.count(MENU_LABEL_SOURCE) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: expected one {MENU_LABEL_SOURCE!r} entry")
+        anchor_end = text.find("\n", text.find(MENU_LABEL_SOURCE))
+        if anchor_end < 0:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: malformed menu label function entry")
+        text = text[:anchor_end + 1] + MENU_LABEL_INSERT + text[anchor_end + 1:]
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if MENU_LABEL_DECL not in text:
+            if include:
+                text = text[:include.end()] + MENU_LABEL_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place menu-label declaration after includes")
+        _menu_label_applied = True
+
+    if MENU_BUTTON_TAG in text:
+        _menu_button_applied = True
+    elif MENU_BUTTON_ANCHOR in text:
+        if text.count(MENU_BUTTON_ANCHOR) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: expected one menu button handler anchor")
+        position = text.find(MENU_BUTTON_ANCHOR)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing the menu button handler")
+        start, end = region
+        if text.find(MENU_BUTTON_TARGET, start, end) < 0:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: menu button target is not a label in the same generated function")
+        text = text.replace(MENU_BUTTON_ANCHOR, MENU_BUTTON_ANCHOR + MENU_BUTTON_INSERT, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if MENU_BUTTON_DECL not in text:
+            if include:
+                text = text[:include.end()] + MENU_BUTTON_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place menu button declaration after includes")
+        _menu_button_applied = True
+
+    for tab_id, (anchor, replacement) in enumerate(OPTIONS_TAB_PATCHES, start=1):
+        tag = f"/* d3_gen_patch_276.py: {'multiplayer' if tab_id == 1 else 'privacy'} tab */"
+        if tag in text:
+            _options_tabs_applied.add(tab_id)
+            continue
+        if anchor not in text:
+            continue
+        if text.count(anchor) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: options tab {tab_id} anchor is ambiguous")
+        text = text.replace(anchor, replacement, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if OPTIONS_DECL not in text:
+            if include:
+                text = text[:include.end()] + OPTIONS_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place options-tab declaration after includes")
+        _options_tabs_applied.add(tab_id)
+
+    for site_id, (anchor, replacement) in enumerate(ONLINE_STATUS_PATCHES, start=1):
+        if replacement in text:
+            _online_status_applied.add(site_id)
+            continue
+        if anchor not in text:
+            continue
+        if text.count(anchor) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: online status site {site_id} anchor is ambiguous")
+        text = text.replace(anchor, replacement, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if ONLINE_STATUS_DECL not in text:
+            if include:
+                text = text[:include.end()] + ONLINE_STATUS_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place online-status declaration after includes")
+        _online_status_applied.add(site_id)
+
+    if MAP_HINT_ENTRY in text:
+        position = text.find(MAP_HINT_ENTRY)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify the map-hint handler")
+        start, end = region
+        body = text[start:end]
+        existing = body.count(MAP_HINT_TAG)
+        matches = list(MAP_HINT_CALL.finditer(body))
+        if existing == 0:
+            if len(matches) != 4:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: expected four map-hint helper calls, found {len(matches)}")
+            body = MAP_HINT_CALL.sub(
+                lambda match: f"{match.group('indent')}if (d3_map_zoom_hints()) {{ "
+                              f"c->x[30] = {match.group('lr')}; f_70001bb550(c); }}  {MAP_HINT_TAG}",
+                body,
+            )
+            text = text[:start] + body + text[end:]
+            include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+            if MAP_HINT_DECL not in text:
+                if include:
+                    text = text[:include.end()] + MAP_HINT_DECL + text[include.end():]
+                else:
+                    raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place map-hint declaration after includes")
+        applied = body.count(MAP_HINT_TAG)
+        if applied != 4:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: map-hint patch coverage is {applied}, expected four")
+        _map_hints_applied += applied
+
+    if INFLATE_TAG in text:
+        _inflate_applied = True
+    elif INFLATE_ENTRY in text:
+        if text.count(INFLATE_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: inflate_fast entry is ambiguous")
+        text = text.replace(INFLATE_ENTRY, INFLATE_ENTRY + INFLATE_INSERT, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if INFLATE_DECL not in text:
+            if include:
+                text = text[:include.end()] + INFLATE_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place inflate declaration after includes")
+        _inflate_applied = True
+
+    if INFLATE_CHECK_TAG in text:
+        _inflate_check_applied = True
+    elif INFLATE_CHECK_ANCHOR in text:
+        if text.count(INFLATE_CHECK_ANCHOR) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: inflate-check anchor is ambiguous")
+        text = text.replace(INFLATE_CHECK_ANCHOR, INFLATE_CHECK_INSERT, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if INFLATE_DECL not in text:
+            if include:
+                text = text[:include.end()] + INFLATE_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place inflate-check declaration after includes")
+        _inflate_check_applied = True
+
+    if TICK_TAG in text:
+        _tick_applied = True
+    elif TICK_ENTRY in text:
+        if text.count(TICK_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: world-step entry is ambiguous")
+        text = text.replace(TICK_ENTRY, TICK_ENTRY + TICK_INSERT, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if TICK_DECL not in text:
+            if include:
+                text = text[:include.end()] + TICK_DECL + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place world-step declaration after includes")
+        _tick_applied = True
+
+    for entry, declaration, tag, insert, label in (
+        (UI_SOUND_ENTRY, UI_SOUND_DECL, UI_SOUND_TAG, UI_SOUND_INSERT, "UI sound-ID"),
+        (UI_PLAY_ENTRY, UI_PLAY_DECL, UI_PLAY_TAG, UI_PLAY_INSERT, "UI sound-play"),
+    ):
+        if tag in text:
+            if tag == UI_SOUND_TAG:
+                _ui_sound_applied = True
+            else:
+                _ui_play_applied = True
+            continue
+        if entry not in text:
+            continue
+        if text.count(entry) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: {label} entry is ambiguous")
+        text = text.replace(entry, entry + insert, 1)
+        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+        if declaration not in text:
+            if include:
+                text = text[:include.end()] + declaration + text[include.end():]
+            else:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place {label} declaration after includes")
+        if tag == UI_SOUND_TAG:
+            _ui_sound_applied = True
+        else:
+            _ui_play_applied = True
+    return text
+
+
+def check_applied() -> None:
+    """Require every enabled patch target to have been seen during full main generation."""
+    if not _applied:
+        raise SystemExit("d3_gen_patch_276: SeasonDropUnlock1 target was not found in generated main C")
+    if not _menu_applied:
+        raise SystemExit("d3_gen_patch_276: menu visibility target was not found in generated main C")
+    if not _menu_label_applied:
+        raise SystemExit("d3_gen_patch_276: menu label target was not found in generated main C")
+    if not _menu_button_applied:
+        raise SystemExit("d3_gen_patch_276: menu button handler target was not found in generated main C")
+    if _options_tabs_applied != {1, 2}:
+        missing = sorted({1, 2} - _options_tabs_applied)
+        raise SystemExit(f"d3_gen_patch_276: options tab target(s) {missing} were not found in generated main C")
+    if _online_status_applied != set(range(1, 7)):
+        missing = sorted(set(range(1, 7)) - _online_status_applied)
+        raise SystemExit(f"d3_gen_patch_276: online status target(s) {missing} were not found in generated main C")
+    if _map_hints_applied != 4:
+        raise SystemExit(f"d3_gen_patch_276: expected four map-hint call patches, found {_map_hints_applied}")
+    if not _inflate_applied:
+        raise SystemExit("d3_gen_patch_276: native inflate_fast target was not found in generated main C")
+    if not _inflate_check_applied:
+        raise SystemExit("d3_gen_patch_276: inflate check target was not found in generated main C")
+    if not _tick_applied:
+        raise SystemExit("d3_gen_patch_276: world-step target was not found in generated main C")
+    if not _ui_sound_applied:
+        raise SystemExit("d3_gen_patch_276: UI sound-ID target was not found in generated main C")
+    if not _ui_play_applied:
+        raise SystemExit("d3_gen_patch_276: UI sound-play target was not found in generated main C")
+    if _season_entries_applied != {1, 2}:
+        missing = sorted({1, 2} - _season_entries_applied)
+        raise SystemExit(f"d3_gen_patch_276: offline-season entry hook(s) {missing} were not found in generated main C")
+    if not _season_init_applied:
+        raise SystemExit("d3_gen_patch_276: offline-season initialization target was not found in generated main C")
+    if not _season_created_applied:
+        raise SystemExit("d3_gen_patch_276: SetGameParamsForHero season-created target was not found in generated main C")
+    if not _season_confirm_applied:
+        raise SystemExit("d3_gen_patch_276: hero season-confirmation target was not found in generated main C")
+    if not _season_drop2_applied:
+        raise SystemExit("d3_gen_patch_276: SeasonDropUnlock2 target was not found in generated main C")
+    if not _game_common_gate_applied:
+        raise SystemExit("d3_gen_patch_276: GameCommonData seasonal gate target was not found in generated main C")
+    if _season_service_applied != {1, 2}:
+        missing = sorted({1, 2} - _season_service_applied)
+        raise SystemExit(f"d3_gen_patch_276: season service target(s) {missing} were not found in generated main C")
+    if not _instant_enchant_applied:
+        raise SystemExit("d3_gen_patch_276: instant-enchant instruction-variant target was not rendered")
