@@ -136,6 +136,11 @@ MAP_HINT_CALL = re.compile(
     r"^(?P<indent>[ \t]*)c->x\[30\] = (?P<lr>0x[0-9a-fA-F]+ull); f_70001bb550\(c\);$",
     re.MULTILINE,
 )
+# IDA 2.7.6 main+0x3E7250: only these four calls add the ZoomIn/ZoomOut/Recenter/ResetZoom hints.
+# MoveMap (+0x3E73D8) and ConsoleUI:Close (+0x3E74DC) use the same helper but must not be gated.
+MAP_HINT_TARGET_LRS_276 = (0x70003E740C, 0x70003E7440, 0x70003E7474, 0x70003E74A8)
+MAP_HINT_OTHER_LRS_276 = (0x70003E73D8, 0x70003E74DC)
+MAP_HINT_ALL_LRS_276 = frozenset((*MAP_HINT_TARGET_LRS_276, *MAP_HINT_OTHER_LRS_276))
 INFLATE_ENTRY = "void f_7000012590(Cpu *c) {\n    FN_ENTER(0x7000012590ull);\n"
 INFLATE_DECL = "_Bool d3_inflate_fast(Cpu *c); void d3_inflate_check(Cpu *c);  /* d3_gen_patch_276.py */\n"
 INFLATE_TAG = "/* d3_gen_patch_276.py: native inflate_fast */"
@@ -513,11 +518,18 @@ def apply_text(fn: str, text: str) -> str:
         existing = body.count(MAP_HINT_TAG)
         matches = list(MAP_HINT_CALL.finditer(body))
         if existing == 0:
-            if len(matches) != 4:
-                raise SystemExit(f"d3_gen_patch_276: {fn}: expected four map-hint helper calls, found {len(matches)}")
+            call_lrs = [int(match.group("lr")[:-3], 16) for match in matches]
+            if len(matches) != 6 or len(set(call_lrs)) != 6 or set(call_lrs) != MAP_HINT_ALL_LRS_276:
+                raise SystemExit(
+                    f"d3_gen_patch_276: {fn}: unexpected 2.7.6 map-helper layout; "
+                    f"expected six unique verified calls, got {[hex(lr) for lr in call_lrs]}"
+                )
             body = MAP_HINT_CALL.sub(
-                lambda match: f"{match.group('indent')}if (d3_map_zoom_hints()) {{ "
-                              f"c->x[30] = {match.group('lr')}; f_70001bb550(c); }}  {MAP_HINT_TAG}",
+                lambda match: (
+                    f"{match.group('indent')}if (d3_map_zoom_hints()) {{ "
+                    f"c->x[30] = {match.group('lr')}; f_70001bb550(c); }}  {MAP_HINT_TAG}"
+                    if int(match.group("lr")[:-3], 16) in MAP_HINT_TARGET_LRS_276 else match.group(0)
+                ),
                 body,
             )
             text = text[:start] + body + text[end:]
@@ -527,9 +539,25 @@ def apply_text(fn: str, text: str) -> str:
                     text = text[:include.end()] + MAP_HINT_DECL + text[include.end():]
                 else:
                     raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place map-hint declaration after includes")
+        elif existing != 4 or len(matches) != 2 or {
+            int(match.group("lr")[:-3], 16) for match in matches
+        } != set(MAP_HINT_OTHER_LRS_276):
+            raise SystemExit(f"d3_gen_patch_276: {fn}: partially applied or duplicate map-hint layout")
+
         applied = body.count(MAP_HINT_TAG)
         if applied != 4:
             raise SystemExit(f"d3_gen_patch_276: {fn}: map-hint patch coverage is {applied}, expected four")
+        for lr in MAP_HINT_TARGET_LRS_276:
+            guarded = (
+                f"if (d3_map_zoom_hints()) {{ c->x[30] = 0x{lr:x}ull; "
+                f"f_70001bb550(c); }}  {MAP_HINT_TAG}"
+            )
+            if body.count(guarded) != 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: zoom-hint target {lr:#x} is missing or duplicated")
+        for lr in MAP_HINT_OTHER_LRS_276:
+            untouched = f"c->x[30] = 0x{lr:x}ull; f_70001bb550(c);"
+            if body.count(untouched) != 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: non-zoom map helper {lr:#x} changed unexpectedly")
         _map_hints_applied += applied
 
     if INFLATE_TAG in text:

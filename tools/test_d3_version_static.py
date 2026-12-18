@@ -111,6 +111,28 @@ class D3SetupSourceTests(unittest.TestCase):
         self.assertIn('D3MainVersion wanted = pass == 0 ? D3_MAIN_277 : D3_MAIN_276;', self.source)
 
 
+class D3MapHintEvidenceTests(unittest.TestCase):
+    def test_exact_276_semantic_sites_match_checked_in_ida_evidence(self):
+        evidence = json.loads((ROOT / "ida_verified_map_hints_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["function"]["module_offset"].lower(), "0x3e7250")
+        targets = evidence["target_sites"]
+        self.assertEqual([site["label"] for site in targets], ["ZoomIn", "ZoomOut", "RecenterMap", "ResetZoom"])
+        self.assertEqual([site["registration_id_w1"] for site in targets], [12, 13, 14, 15])
+        for site in targets + evidence["non_target_sites"]:
+            self.assertEqual(int(site["return_va"], 16), int(site["call_va"], 16) + 4)
+            self.assertEqual(int(site["generator_lr"], 16), 0x7000000000 + int(site["return_va"], 16) - int(evidence["analysis_base"], 16))
+        import d3_gen_patch_276
+        self.assertEqual(
+            tuple(int(site["generator_lr"], 16) for site in targets),
+            d3_gen_patch_276.MAP_HINT_TARGET_LRS_276,
+        )
+        self.assertEqual(
+            tuple(int(site["generator_lr"], 16) for site in evidence["non_target_sites"]),
+            d3_gen_patch_276.MAP_HINT_OTHER_LRS_276,
+        )
+
+
 class D3MouseRoutingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -768,15 +790,17 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, r"options tab target.*\[2\]"):
             self.patcher.check_applied()
 
-    def test_map_hint_patch_is_limited_to_verified_handler_and_four_calls(self):
-        calls = "".join(
-            f"    c->x[30] = 0x70003e{ret:04x}ull; f_70001bb550(c);\n"
-            for ret in (0x747c, 0x74b0, 0x74e4, 0x7518)
-        )
+    def test_map_hint_patch_gates_only_four_zoom_prompts_in_six_call_handler(self):
+        lrs = self.patcher.MAP_HINT_TARGET_LRS_276 + self.patcher.MAP_HINT_OTHER_LRS_276
+        calls = "".join(f"    c->x[30] = 0x{lr:x}ull; f_70001bb550(c);\n" for lr in lrs)
         source = '#include "cpu.h"\n' + self.patcher.MAP_HINT_ENTRY + "\n" + calls + "}\n"
         patched = self.patcher.apply_text("main_map.c", source)
         self.assertEqual(patched.count(self.patcher.MAP_HINT_TAG), 4)
-        self.assertIn("if (d3_map_zoom_hints())", patched)
+        for lr in self.patcher.MAP_HINT_TARGET_LRS_276:
+            self.assertIn(f"c->x[30] = 0x{lr:x}ull; f_70001bb550(c); }}  {self.patcher.MAP_HINT_TAG}", patched)
+        for lr in self.patcher.MAP_HINT_OTHER_LRS_276:
+            self.assertIn(f"c->x[30] = 0x{lr:x}ull; f_70001bb550(c);", patched)
+            self.assertNotIn(f"d3_map_zoom_hints()) {{ c->x[30] = 0x{lr:x}ull", patched)
         self.assertIn(self.patcher.MAP_HINT_DECL, patched)
         self.assertEqual(self.patcher._map_hints_applied, 4)
         self.patcher._applied = True
@@ -785,7 +809,6 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._menu_button_applied = True
         self.patcher._options_tabs_applied = {1, 2}
         self.patcher._online_status_applied = set(range(1, 7))
-        self.patcher._map_hints_applied = 4
         self.patcher._inflate_applied = True
         self.patcher._inflate_check_applied = True
         self.patcher._tick_applied = True
@@ -801,12 +824,28 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._instant_enchant_applied = True
         self.patcher.check_applied()
 
-    def test_map_hint_patch_refuses_incomplete_call_site_set(self):
-        source = (
-            '#include "cpu.h"\n' + self.patcher.MAP_HINT_ENTRY + "\n"
-            + "    c->x[30] = 0x70003e747cull; f_70001bb550(c);\n}\n"
-        )
-        with self.assertRaisesRegex(SystemExit, "expected four map-hint helper calls, found 1"):
+    def test_map_hint_patch_rejects_missing_zoom_target(self):
+        lrs = list(self.patcher.MAP_HINT_TARGET_LRS_276 + self.patcher.MAP_HINT_OTHER_LRS_276)
+        lrs.remove(self.patcher.MAP_HINT_TARGET_LRS_276[-1])
+        calls = "".join(f"    c->x[30] = 0x{lr:x}ull; f_70001bb550(c);\n" for lr in lrs)
+        source = '#include "cpu.h"\n' + self.patcher.MAP_HINT_ENTRY + "\n" + calls + "}\n"
+        with self.assertRaisesRegex(SystemExit, "unexpected 2.7.6 map-helper layout"):
+            self.patcher.apply_text("main_map.c", source)
+
+    def test_map_hint_patch_rejects_duplicate_call_instruction(self):
+        lrs = list(self.patcher.MAP_HINT_TARGET_LRS_276 + self.patcher.MAP_HINT_OTHER_LRS_276)
+        lrs[-1] = lrs[0]
+        calls = "".join(f"    c->x[30] = 0x{lr:x}ull; f_70001bb550(c);\n" for lr in lrs)
+        source = '#include "cpu.h"\n' + self.patcher.MAP_HINT_ENTRY + "\n" + calls + "}\n"
+        with self.assertRaisesRegex(SystemExit, "unexpected 2.7.6 map-helper layout"):
+            self.patcher.apply_text("main_map.c", source)
+
+    def test_map_hint_patch_rejects_unexpected_sixth_helper(self):
+        lrs = list(self.patcher.MAP_HINT_TARGET_LRS_276 + self.patcher.MAP_HINT_OTHER_LRS_276)
+        lrs[-1] = 0x70003E7500
+        calls = "".join(f"    c->x[30] = 0x{lr:x}ull; f_70001bb550(c);\n" for lr in lrs)
+        source = '#include "cpu.h"\n' + self.patcher.MAP_HINT_ENTRY + "\n" + calls + "}\n"
+        with self.assertRaisesRegex(SystemExit, "unexpected 2.7.6 map-helper layout"):
             self.patcher.apply_text("main_map.c", source)
 
     def test_native_inflate_fast_entry_and_check_hooks(self):

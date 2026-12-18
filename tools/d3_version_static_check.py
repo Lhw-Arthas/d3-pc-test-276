@@ -194,7 +194,12 @@ def check_sources(workspace: Path) -> list[str]:
            "d3_ui_play_seen((uint32_t)c->x[0], c->x[30])" in patch_276_py and
            "UI sound-ID target was not found" in patch_276_py and "UI sound-play target was not found" in patch_276_py and
            "MAP_HINT_ENTRY = \"void f_70003e7250(Cpu *c) {\"" in patch_276_py and
-           "MAP_HINT_CALL = re.compile(" in patch_276_py and "expected four map-hint helper calls" in patch_276_py and
+           "MAP_HINT_CALL = re.compile(" in patch_276_py and
+           "MAP_HINT_TARGET_LRS_276 = (0x70003E740C, 0x70003E7440, 0x70003E7474, 0x70003E74A8)" in patch_276_py and
+           "MAP_HINT_OTHER_LRS_276 = (0x70003E73D8, 0x70003E74DC)" in patch_276_py and
+           "len(matches) != 6" in patch_276_py and "set(call_lrs) != MAP_HINT_ALL_LRS_276" in patch_276_py and
+           "expected six unique verified calls" in patch_276_py and
+           "map-hint patch coverage is {applied}, expected four" in patch_276_py and
            "d3_map_zoom_hints()" in patch_276_py and
            bool(re.search(r"int\s+d3_menu_hidden\s*\(uint32_t\s+menu,\s*uint32_t\s+id\)", menu_c)) and
            bool(re.search(r"uint32_t\s+d3_menu_label_id\s*\(uint32_t\s+id\)", menu_c)) and
