@@ -73,11 +73,20 @@ MENU_LABEL_SOURCE = "void f_700035bbe0(Cpu *c) {"
 MENU_LABEL_DECL = "uint32_t d3_menu_label_id(uint32_t id);  /* d3_gen_patch_276.py */\n"
 MENU_LABEL_TAG = "/* d3_gen_patch_276.py: menu label id */"
 MENU_LABEL_INSERT = f"    c->x[0] = d3_menu_label_id((uint32_t)c->x[0]);  {MENU_LABEL_TAG}\n"
-MENU_BUTTON_ANCHOR = (
+# IDA 2.7.6 main+0x361780: load the selected menu action at +0x361818, then
+# range-check and dispatch it through the 30-entry jump table. The load itself
+# has no generated-C label because +0x36181C is not a basic-block leader.
+MENU_BUTTON_ENTRY = "void f_7000361780(Cpu *c) {"
+MENU_BUTTON_ID_LOAD = (
     "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n"
-    "L_700036181c:;\n"
 )
+MENU_BUTTON_DISPATCH = (
+    "    (void)(subs32(c, (uint32_t)c->x[8], 0x1dull));\n"
+    "    if (COND_HI(c)) { goto L_7000361970; }\n"
+)
+MENU_BUTTON_ANCHOR = MENU_BUTTON_ID_LOAD + MENU_BUTTON_DISPATCH
 MENU_BUTTON_TARGET = "L_70003617a4:;"
+MENU_BUTTON_BOUNDS_TARGET = "L_7000361970:;"
 MENU_BUTTON_DECL = "int d3_pc_settings_entry(uint32_t id);  /* d3_gen_patch_276.py */\n"
 MENU_BUTTON_TAG = "/* d3_gen_patch_276.py: menu button handler */"
 MENU_BUTTON_INSERT = (
@@ -177,7 +186,7 @@ _season_service_applied = set()
 _instant_enchant_applied = False
 _menu_applied = False
 _menu_label_applied = False
-_menu_button_applied = False
+_menu_button_applied = 0
 _options_tabs_applied = set()
 _online_status_applied = set()
 _map_hints_applied = 0
@@ -453,25 +462,48 @@ def apply_text(fn: str, text: str) -> str:
         _menu_label_applied = True
 
     if MENU_BUTTON_TAG in text:
-        _menu_button_applied = True
-    elif MENU_BUTTON_ANCHOR in text:
-        if text.count(MENU_BUTTON_ANCHOR) != 1:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: expected one menu button handler anchor")
-        position = text.find(MENU_BUTTON_ANCHOR)
+        if text.count(MENU_BUTTON_TAG) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: menu button patch tag is duplicated")
+        position = text.find(MENU_BUTTON_TAG)
+        region = _function_region(text, position)
+        if region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing the menu button patch")
+        start, end = region
+        body = text[start:end]
+        patched_selector = MENU_BUTTON_ID_LOAD + MENU_BUTTON_INSERT + MENU_BUTTON_DISPATCH
+        if (body.count(MENU_BUTTON_ENTRY) != 1 or body.count(patched_selector) != 1 or
+                body.count(MENU_BUTTON_TARGET) != 1 or body.count(MENU_BUTTON_BOUNDS_TARGET) != 1):
+            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched menu button layout is incomplete or ambiguous")
+        _menu_button_applied += 1
+    elif MENU_BUTTON_ENTRY in text:
+        if text.count(MENU_BUTTON_ENTRY) != 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: expected one 2.7.6 menu button handler entry")
+        position = text.find(MENU_BUTTON_ENTRY)
         region = _function_region(text, position)
         if region is None:
             raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing the menu button handler")
         start, end = region
-        if text.find(MENU_BUTTON_TARGET, start, end) < 0:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: menu button target is not a label in the same generated function")
-        text = text.replace(MENU_BUTTON_ANCHOR, MENU_BUTTON_ANCHOR + MENU_BUTTON_INSERT, 1)
+        body = text[start:end]
+        if (body.count(MENU_BUTTON_ID_LOAD) != 1 or body.count(MENU_BUTTON_DISPATCH) != 1 or
+                body.count(MENU_BUTTON_ANCHOR) != 1):
+            raise SystemExit(f"d3_gen_patch_276: {fn}: verified 2.7.6 menu selector/dispatch anchor is missing or ambiguous")
+        if body.count(MENU_BUTTON_TARGET) != 1 or body.count(MENU_BUTTON_BOUNDS_TARGET) != 1:
+            raise SystemExit(
+                f"d3_gen_patch_276: {fn}: menu button targets must each occur once in the same generated function"
+            )
+        patched_body = body.replace(
+            MENU_BUTTON_ANCHOR,
+            MENU_BUTTON_ID_LOAD + MENU_BUTTON_INSERT + MENU_BUTTON_DISPATCH,
+            1,
+        )
+        text = text[:start] + patched_body + text[end:]
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
         if MENU_BUTTON_DECL not in text:
             if include:
                 text = text[:include.end()] + MENU_BUTTON_DECL + text[include.end():]
             else:
                 raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place menu button declaration after includes")
-        _menu_button_applied = True
+        _menu_button_applied += 1
 
     for tab_id, (anchor, replacement) in enumerate(OPTIONS_TAB_PATCHES, start=1):
         tag = f"/* d3_gen_patch_276.py: {'multiplayer' if tab_id == 1 else 'privacy'} tab */"
@@ -638,8 +670,10 @@ def check_applied() -> None:
         raise SystemExit("d3_gen_patch_276: menu visibility target was not found in generated main C")
     if not _menu_label_applied:
         raise SystemExit("d3_gen_patch_276: menu label target was not found in generated main C")
-    if not _menu_button_applied:
-        raise SystemExit("d3_gen_patch_276: menu button handler target was not found in generated main C")
+    if _menu_button_applied != 1:
+        raise SystemExit(
+            f"d3_gen_patch_276: menu button handler target coverage is {_menu_button_applied}, expected exactly one"
+        )
     if _options_tabs_applied != {1, 2}:
         missing = sorted({1, 2} - _options_tabs_applied)
         raise SystemExit(f"d3_gen_patch_276: options tab target(s) {missing} were not found in generated main C")

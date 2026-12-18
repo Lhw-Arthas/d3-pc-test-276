@@ -6,6 +6,7 @@ import the game generator, generate code, or claim 2.7.6 runtime support.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from pathlib import Path
 
@@ -176,6 +177,27 @@ def check_sources(workspace: Path) -> list[str]:
            bool(re.search(r"int\s+d3_mods_season_confirm\s*\(Cpu\s*\*c\)", mods_c)),
            "offline-season entry hooks must match the mapped entries and existing HLE behavior")
     menu_c = _read(workspace / "runtime/hle/d3_menu.c")
+    menu_button_evidence = json.loads(_read(workspace / "ida_verified_menu_button_276.json"))
+    _check(menu_button_evidence.get("source_build_id") == EXPECTED_IDS["d3_2_7_6"] and
+           menu_button_evidence.get("analysis_base") == "0x7100000000" and
+           menu_button_evidence.get("function", {}).get("module_offset", "").lower() == "0x361780" and
+           menu_button_evidence.get("selector", {}).get("module_offset", "").lower() == "0x361818" and
+           int(menu_button_evidence["selector"]["generator_guest_address"], 16) ==
+           0x7000000000 + int(menu_button_evidence["selector"]["module_offset"], 16) and
+           menu_button_evidence.get("cross_checks", {}).get("d3_pc_test") == [] and
+           menu_button_evidence.get("cross_checks", {}).get("d3hack") == [] and
+           "does not independently prove numeric meanings" in menu_button_evidence.get("selector", {}).get("semantic_scope", ""),
+           "menu-button IDA evidence must bind to the exact 2.7.6 selector while preserving its cross-check limits")
+    _check('MENU_BUTTON_ENTRY = "void f_7000361780(Cpu *c) {"' in patch_276_py and
+           "MENU_BUTTON_ID_LOAD = (" in patch_276_py and "MENU_BUTTON_DISPATCH = (" in patch_276_py and
+           "MENU_BUTTON_ANCHOR = MENU_BUTTON_ID_LOAD + MENU_BUTTON_DISPATCH" in patch_276_py and
+           'MENU_BUTTON_BOUNDS_TARGET = "L_7000361970:;"' in patch_276_py and
+           "verified 2.7.6 menu selector/dispatch anchor is missing or ambiguous" in patch_276_py and
+           "menu button patch tag is duplicated" in patch_276_py and
+           "already-patched menu button layout is incomplete or ambiguous" in patch_276_py and
+           "_menu_button_applied != 1" in patch_276_py and
+           "coverage is {_menu_button_applied}, expected exactly one" in patch_276_py,
+           "2.7.6 menu-button generator coverage must reject missing, duplicate and unexpected selector layouts")
     _check("MENU_SOURCE = \"void f_700035bf80(Cpu *c) {\"" in patch_276_py and
            "d3_menu_hidden((uint32_t)c->x[0], (uint32_t)c->x[1])" in patch_276_py and
            "MENU_LABEL_SOURCE = \"void f_700035bbe0(Cpu *c) {\"" in patch_276_py and

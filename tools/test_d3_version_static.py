@@ -79,6 +79,18 @@ class WorkspaceChecks(unittest.TestCase):
             with self.subTest(path=path):
                 check_main_nso(path, bid)
 
+    def test_windows_only_workflow_is_manual_and_does_not_require_a_tag(self):
+        workflow = (ROOT / ".github/workflows/windows-only.yml").read_text(encoding="utf-8")
+        jobs = workflow.split("jobs:", 1)[1]
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertNotIn("inputs:", workflow)
+        self.assertEqual(re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):$", jobs), ["windows"])
+        self.assertIn("runs-on: windows-2022", workflow)
+        self.assertIn('run: make -j"$(nproc)" dist', workflow)
+        self.assertIn("actions/upload-artifact@v4", workflow)
+        self.assertIn("path: build/dist/*.zip", workflow)
+        self.assertNotIn("gh release", workflow.lower())
+
 
 class D3SetupSourceTests(unittest.TestCase):
     @classmethod
@@ -130,6 +142,36 @@ class D3MapHintEvidenceTests(unittest.TestCase):
         self.assertEqual(
             tuple(int(site["generator_lr"], 16) for site in evidence["non_target_sites"]),
             d3_gen_patch_276.MAP_HINT_OTHER_LRS_276,
+        )
+
+
+class D3MenuButtonEvidenceTests(unittest.TestCase):
+    def test_ida_selector_evidence_matches_the_exact_276_patch_anchor(self):
+        evidence = json.loads((ROOT / "ida_verified_menu_button_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["analysis_base"], "0x7100000000")
+        self.assertEqual(evidence["function"]["module_offset"].lower(), "0x361780")
+        self.assertEqual(evidence["selector"]["module_offset"].lower(), "0x361818")
+        self.assertEqual(
+            int(evidence["selector"]["generator_guest_address"], 16),
+            0x7000000000 + int(evidence["selector"]["module_offset"], 16),
+        )
+        self.assertEqual(evidence["selector"]["instruction"], "LDR W8, [X9, X8, LSL#2]")
+        self.assertIn("CMP W8, #0x1D", evidence["selector"]["following_instructions"])
+        self.assertEqual(evidence["cross_checks"]["d3_pc_test"], [])
+        self.assertEqual(evidence["cross_checks"]["d3hack"], [])
+        self.assertIn("does not independently prove numeric meanings", evidence["selector"]["semantic_scope"])
+
+        import d3_gen_patch_276
+        self.assertEqual(d3_gen_patch_276.MENU_BUTTON_ENTRY, "void f_7000361780(Cpu *c) {")
+        self.assertEqual(
+            d3_gen_patch_276.MENU_BUTTON_ID_LOAD,
+            "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n",
+        )
+        self.assertEqual(
+            d3_gen_patch_276.MENU_BUTTON_DISPATCH,
+            "    (void)(subs32(c, (uint32_t)c->x[8], 0x1dull));\n"
+            "    if (COND_HI(c)) { goto L_7000361970; }\n",
         )
 
 
@@ -281,7 +323,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         d3_gen_patch_276._instant_enchant_applied = False
         d3_gen_patch_276._menu_applied = False
         d3_gen_patch_276._menu_label_applied = False
-        d3_gen_patch_276._menu_button_applied = False
+        d3_gen_patch_276._menu_button_applied = 0
         d3_gen_patch_276._options_tabs_applied = set()
         d3_gen_patch_276._online_status_applied = set()
         d3_gen_patch_276._map_hints_applied = 0
@@ -710,15 +752,20 @@ class D3SeasonPatch276Tests(unittest.TestCase):
             '#include "cpu.h"\n'
             'void f_7000361780(Cpu *c) {\n'
             '    FN_ENTER(0x7000361780ull);\n'
-            f'{self.patcher.MENU_BUTTON_ANCHOR}'
             f'{self.patcher.MENU_BUTTON_TARGET}\n'
+            '    return;\n'
+            f'{self.patcher.MENU_BUTTON_ANCHOR}'
+            f'{self.patcher.MENU_BUTTON_BOUNDS_TARGET}\n'
             '    return;\n'
             '}\n'
         )
-        patched = self.patcher.apply_text("main_000.c", source)
+        patched = self.patcher.apply_text("main_071.c", source)
+        expected = self.patcher.MENU_BUTTON_ID_LOAD + self.patcher.MENU_BUTTON_INSERT + self.patcher.MENU_BUTTON_DISPATCH
+        self.assertIn(expected, patched)
         self.assertIn("d3_pc_settings_entry((uint32_t)c->x[8])", patched)
         self.assertIn("if (r_ < 0) goto L_70003617a4;", patched)
         self.assertIn(self.patcher.MENU_BUTTON_DECL, patched)
+        self.assertEqual(self.patcher._menu_button_applied, 1)
         self.patcher._applied = True
         self.patcher._menu_applied = True
         self.patcher._menu_label_applied = True
@@ -740,18 +787,78 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._instant_enchant_applied = True
         self.patcher.check_applied()
 
+    def test_menu_button_patch_rejects_missing_dispatch_anchor(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000361780(Cpu *c) {\n'
+            f'{self.patcher.MENU_BUTTON_ID_LOAD}'
+            f'{self.patcher.MENU_BUTTON_TARGET}\n'
+            f'{self.patcher.MENU_BUTTON_BOUNDS_TARGET}\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "selector/dispatch anchor is missing or ambiguous"):
+            self.patcher.apply_text("main_071.c", source)
+
+    def test_menu_button_patch_rejects_duplicate_selector_instruction(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000361780(Cpu *c) {\n'
+            f'{self.patcher.MENU_BUTTON_ANCHOR}'
+            f'{self.patcher.MENU_BUTTON_ID_LOAD}'
+            f'{self.patcher.MENU_BUTTON_DISPATCH}'
+            f'{self.patcher.MENU_BUTTON_TARGET}\n'
+            f'{self.patcher.MENU_BUTTON_BOUNDS_TARGET}\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "selector/dispatch anchor is missing or ambiguous"):
+            self.patcher.apply_text("main_071.c", source)
+
+    def test_menu_button_patch_rejects_unexpected_target_layout(self):
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000361780(Cpu *c) {\n'
+            f'{self.patcher.MENU_BUTTON_ANCHOR}'
+            f'{self.patcher.MENU_BUTTON_TARGET}\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "targets must each occur once in the same generated function"):
+            self.patcher.apply_text("main_071.c", source)
+
     def test_menu_button_patch_rejects_cross_function_target(self):
         source = (
             '#include "cpu.h"\n'
             'void f_7000361780(Cpu *c) {\n'
             f'{self.patcher.MENU_BUTTON_ANCHOR}'
+            f'{self.patcher.MENU_BUTTON_BOUNDS_TARGET}\n'
             '}\n'
             'void f_70003617a4(Cpu *c) {\n'
             f'{self.patcher.MENU_BUTTON_TARGET}\n'
             '}\n'
         )
         with self.assertRaisesRegex(SystemExit, "same generated function"):
-            self.patcher.apply_text("main_000.c", source)
+            self.patcher.apply_text("main_071.c", source)
+
+    def test_menu_button_generation_requires_exactly_one_target(self):
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        with self.assertRaisesRegex(SystemExit, "coverage is 0, expected exactly one"):
+            self.patcher.check_applied()
+
+        source = (
+            '#include "cpu.h"\n'
+            'void f_7000361780(Cpu *c) {\n'
+            f'{self.patcher.MENU_BUTTON_TARGET}\n'
+            '    return;\n'
+            f'{self.patcher.MENU_BUTTON_ANCHOR}'
+            f'{self.patcher.MENU_BUTTON_BOUNDS_TARGET}\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_071.c", source)
+        self.patcher.apply_text("main_071.c", patched)
+        self.assertEqual(self.patcher._menu_button_applied, 2)
+        with self.assertRaisesRegex(SystemExit, "coverage is 2, expected exactly one"):
+            self.patcher.check_applied()
 
     def test_options_tab_hooks_guard_multiplayer_and_privacy(self):
         for tab_id, (anchor, replacement) in enumerate(self.patcher.OPTIONS_TAB_PATCHES, start=1):
