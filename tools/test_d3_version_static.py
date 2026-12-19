@@ -111,6 +111,17 @@ class WorkspaceChecks(unittest.TestCase):
             self.assertEqual(rows[source_offset]["match_method"], "ida_semantic_context")
             self.assertIn("ida_verified_music_volume_276.json", rows[source_offset]["cross_checks"]["ida_276_277"])
 
+    def test_ui_sound_play_routes_276_guest_target(self):
+        source = (ROOT / "runtime/hle/d3_menu.c").read_text(encoding="utf-8")
+        self.assertIn("extern bool game_is_d3_276(void);", source)
+        self.assertIn("D3_UI_PLAY_277 0x7000315e20ull", source)
+        self.assertIn("D3_UI_PLAY_276 0x7000315e10ull", source)
+        self.assertIn("return game_is_d3_276() ? D3_UI_PLAY_276 : D3_UI_PLAY_277;", source)
+        self.assertIn("guest_call(c, d3_ui_play_target());", source)
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        row = next(row for row in mapping["entries"] if row.get("address_277", "").lower() == "0x315e20")
+        self.assertEqual(row["address_276"].lower(), "0x315e10")
+
     def test_windows_only_workflow_is_manual_and_does_not_require_a_tag(self):
         workflow = (ROOT / ".github/workflows/windows-only.yml").read_text(encoding="utf-8")
         jobs = workflow.split("jobs:", 1)[1]

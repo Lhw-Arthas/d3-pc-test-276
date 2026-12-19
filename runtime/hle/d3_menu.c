@@ -84,6 +84,7 @@ int d3_pc_settings_entry(uint32_t id) {
 // (the tester 2026-11-15). D3_LOG_UI_SOUNDS=1: log each number the game plays and from which thread (bring-up).
 #include "../hle.h"
 extern uint64_t kernel_current_thread_id(void);
+extern bool game_is_d3_276(void);
 void d3_ui_sound_seen(uint32_t id) {
     static int on = -1;
     if (on < 0) on = getenv("D3_LOG_UI_SOUNDS") != NULL;
@@ -106,6 +107,11 @@ void d3_ui_play_seen(uint32_t snd, uint64_t lr) {
 #include <string.h>
 #include "../cpu.h"
 extern void guest_call(Cpu *c, uint64_t addr);
+#define D3_UI_PLAY_277 0x7000315e20ull
+#define D3_UI_PLAY_276 0x7000315e10ull
+static uint64_t d3_ui_play_target(void) {
+    return game_is_d3_276() ? D3_UI_PLAY_276 : D3_UI_PLAY_277;
+}
 static _Atomic uint32_t g_snd_pending;
 void d3_ui_sound_queue(uint32_t snd) { atomic_store(&g_snd_pending, snd); }
 void d3_ui_sound_run(Cpu *c) {
@@ -115,7 +121,7 @@ void d3_ui_sound_run(Cpu *c) {
     save = *c;
     c->x[0] = snd;
     c->x[1] = *(volatile uint64_t *)(uintptr_t)0x700114b760ull;  // (what the game's own menus pass with it)
-    guest_call(c, 0x7000315e20ull);
+    guest_call(c, d3_ui_play_target());
     *c = save;
     static int logged;
     if (!logged++) LOG("[uisound] our menu plays the game's sounds (first: %u, thread %llu)\n", snd,

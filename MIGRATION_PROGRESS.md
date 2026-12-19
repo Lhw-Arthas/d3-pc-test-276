@@ -47,6 +47,8 @@
 
 - 本轮对最后一项多匹配 `F_PUBFILE_DONE` 完成消歧：2.7.7 / 2.7.6 IDA 均显示 `main+0x66B10` 的 StorageGetPublisherFile callback setup 在 `main+0x66B90` 引用 `main+0x70850`，其 `0x204` 字节异步 callback-wrapper 语义与构造布局相同；另一候选 `main+0x70EC0` 在 2.7.6 是由另一 setup 点 `main+0x66E44` 引用。证据记录于 `ida_verified_pubfile_done_276.json`，地址映射唯一确认为 `0x70850→0x70850`；未声称 d3-pc-test 或 d3hack 提供独立 2.7.6 对照，也未新增 runtime/generator 路由。新增 1 项证据映射回归测试（87 项），此前测试均保留；2.7.6 runtime 继续 fail-closed。当前映射报告 372 项：325 unique、0 multiple、47 unmatched。
 
+- 针对最新运行日志 `FATAL: no function at 7000315e20`，确认是 UI sound-play HLE 仍硬编码 2.7.7 目标；映射报告已有精确 `0x315E20→0x315E10`。`runtime/hle/d3_menu.c` 现根据 `game_is_d3_276()` 调用 2.7.6 的 `0x7000315E10`，2.7.7 保持 `0x7000315E20`，并新增静态回归覆盖。未修改生成器或运行时版本识别。
+
 - 本轮继续修复音频 HLE：两版 IDA 直接确认 `main+0x31C1A0` 都是创建 `Music` channel group 并写入同一 group global 的初始化位置；`ChannelControl::setVolume` wrapper/implementation 语义也一致，地址为 `0xA4D720→0xA4D620`、实际调用目标 `0xA4E050→0xA4DF50`。`runtime/hle/d3_volume.c` 现在依据 `game_is_d3_276()` 选择 2.7.6 的 `0x7000A4DF50`，2.7.7 保持 `0x7000A4E050`，避免直接放行 2.7.6 后继续调用 2.7.7 的 FMOD 函数。证据见 `ida_verified_music_volume_276.json`；映射报告同步将 `0x31C1A0` 从 unmatched 更新为 `ida_semantic_context`，并补充 wrapper/implementation 证据。新增 1 项静态回归测试，现为 89 项；全部检查通过，未执行 C/C++ 构建。
 
 - 多匹配候选已全部消歧；剩余 code-looking misses 与音频/SDK/data/global 地址继续按语义证据逐项评估，不按邻近性选择。

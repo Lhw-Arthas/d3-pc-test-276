@@ -231,6 +231,13 @@ def check_sources(workspace: Path) -> list[str]:
            "return game_is_d3_276() ? D3_CHANNELCONTROL_SETVOLUME_276 : D3_CHANNELCONTROL_SETVOLUME_277;" in volume_c and
            "guest_call(c, d3_channelcontrol_setvolume())" in volume_c,
            "music volume HLE must route ChannelControl::setVolume by D3 build")
+    ui_play_runtime = _read(workspace / "runtime/hle/d3_menu.c")
+    _check("D3_UI_PLAY_277 0x7000315e20ull" in ui_play_runtime and
+           "D3_UI_PLAY_276 0x7000315e10ull" in ui_play_runtime and
+           "return game_is_d3_276() ? D3_UI_PLAY_276 : D3_UI_PLAY_277;" in ui_play_runtime and
+           "guest_call(c, d3_ui_play_target());" in ui_play_runtime and
+           mapping_rows.get("0x315e20", {}).get("address_276", "").lower() == "0x315e10",
+           "UI sound-play HLE must route the 2.7.6 guest target")
     pause_runtime = _read(workspace / "runtime/hle/d3_menu.c")
     _check('PAUSE_MENU_ENTRY = "void f_700021f480(Cpu *c) {"' in patch_276_py and
            "PAUSE_MENU_PATCHES_276 = tuple(" in patch_276_py and
