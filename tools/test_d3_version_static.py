@@ -346,6 +346,8 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         d3_gen_patch_276._game_common_gate_applied = 0
         d3_gen_patch_276._season_service_applied = set()
         d3_gen_patch_276._instant_enchant_applied = False
+        d3_gen_patch_276._instant_craft_applied = False
+        d3_gen_patch_276._pause_menu_applied = {i: 1 for i in range(1, 6)}
         d3_gen_patch_276._menu_applied = False
         d3_gen_patch_276._menu_label_applied = False
         d3_gen_patch_276._menu_button_applied = 0
@@ -369,6 +371,8 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = 1
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
+        self.patcher._pause_menu_applied = {i: 1 for i in range(1, 6)}
         self.patcher._menu_applied = True
         self.patcher._menu_label_applied = True
         self.patcher._menu_button_applied = 1
@@ -403,6 +407,125 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.assertIn("d3-pc-test", gate["cross_checks"]["d3_pc_test"]["source"])
         self.assertIn("offsets_patch_only.inl:118", gate["cross_checks"]["d3hack"]["source"])
 
+    def test_pause_menu_callpoints_have_two_build_semantic_evidence(self):
+        evidence = json.loads((ROOT / "ida_verified_pause_menu_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["build_ids"]["2.7.6"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["build_ids"]["2.7.7"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["function"]["module_offset"], "0x21f480")
+        expected = {
+            0x21F55C: (2, "Console:NetworkOptions"),
+            0x21F610: (4, "Console:Challenges"),
+            0x21F65C: (5, "Console:Leaderboards"),
+            0x21F6A4: (6, "ConsoleSeasonJourney:Title"),
+            0x21F704: (9, "Console:ConnectToDemonwareSwitch"),
+        }
+        self.assertEqual(len(evidence["sites"]), 5)
+        for site in evidence["sites"]:
+            offset = int(site["offset_276"], 16)
+            self.assertEqual(site["offset_276"], site["offset_277"])
+            self.assertEqual((site["menu_id"], site["label"]), expected[offset])
+            self.assertEqual(int(site["ida_va_276"], 16), 0x7100000000 + offset)
+        self.assertIn("not claimed", evidence["cross_checks"]["d3_pc_test"])
+        self.assertIn("not claimed", evidence["cross_checks"]["d3hack"])
+
+    def test_f_closing_mapping_is_disambiguated_by_two_build_table_slot(self):
+        evidence = json.loads((ROOT / "ida_verified_f_closing_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id_277"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["site"]["offset_277"], "0x8db530")
+        self.assertEqual(evidence["site"]["offset_276"], "0x8db430")
+        self.assertEqual(evidence["site"]["function_size_277"], "0xd8")
+        self.assertEqual(evidence["site"]["function_size_276"], "0xd8")
+        self.assertEqual(evidence["site"]["referencing_table_slot_offset"], "0x10ffa40")
+        self.assertIn("same table slot", evidence["cross_checks"]["ida_276_277"])
+        self.assertIn("none is claimed", evidence["cross_checks"]["d3_pc_test"])
+        self.assertIn("none is claimed", evidence["cross_checks"]["d3hack"])
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = [row for row in mapping["entries"] if row.get("address_277", "").lower() == "0x8db530"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["address_276"].lower(), "0x8db430")
+        self.assertEqual(rows[0]["confidence_status"], "unique")
+        self.assertEqual(rows[0]["match_method"], "ida_semantic_context")
+        self.assertIn("ida_verified_f_closing_276.json", rows[0]["cross_checks"]["ida_276_277"])
+
+    def test_player_warp_mapping_is_disambiguated_by_two_build_table_slot(self):
+        evidence = json.loads((ROOT / "ida_verified_player_warp_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id_277"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["site"]["offset_277"], "0x8c18d0")
+        self.assertEqual(evidence["site"]["offset_276"], "0x8c17d0")
+        self.assertEqual(evidence["site"]["function_size_277"], "0xec")
+        self.assertEqual(evidence["site"]["function_size_276"], "0xec")
+        self.assertEqual(evidence["site"]["referencing_table_slot_offset"], "0x10fe770")
+        self.assertIn("same main+0x10FE770", evidence["cross_checks"]["ida_276_277"])
+        self.assertIn("none is claimed", evidence["cross_checks"]["d3_pc_test"])
+        self.assertIn("none is claimed", evidence["cross_checks"]["d3hack"])
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = [row for row in mapping["entries"] if row.get("address_277", "").lower() == "0x8c18d0"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["address_276"].lower(), "0x8c17d0")
+        self.assertEqual(rows[0]["confidence_status"], "unique")
+        self.assertEqual(rows[0]["match_method"], "ida_semantic_context")
+        self.assertIn("ida_verified_player_warp_276.json", rows[0]["cross_checks"]["ida_276_277"])
+
+    def test_pubfile_done_mapping_is_disambiguated_by_callback_setup(self):
+        evidence = json.loads((ROOT / "ida_verified_pubfile_done_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id_277"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["site"]["offset_277"], "0x70850")
+        self.assertEqual(evidence["site"]["offset_276"], "0x70850")
+        self.assertEqual(evidence["site"]["function_size_277"], "0x204")
+        self.assertEqual(evidence["site"]["function_size_276"], "0x204")
+        self.assertEqual(evidence["site"]["caller_callback_setup_offset"], "0x66b90")
+        self.assertEqual(evidence["site"]["alternate_candidate_offset_276"], "0x70ec0")
+        self.assertIn("same main+0x66B90", evidence["cross_checks"]["ida_276_277"])
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = [row for row in mapping["entries"] if row.get("address_277", "").lower() == "0x70850"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["address_276"].lower(), "0x70850")
+        self.assertEqual(rows[0]["confidence_status"], "unique")
+        self.assertEqual(rows[0]["match_method"], "ida_semantic_context")
+        self.assertIn("ida_verified_pubfile_done_276.json", rows[0]["cross_checks"]["ida_276_277"])
+
+    def test_pause_menu_gates_all_five_verified_callpoints_once(self):
+        self.patcher._pause_menu_applied = {}
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.PAUSE_MENU_ENTRY}\n'
+            + "".join(anchor for _, anchor, _, _ in self.patcher.PAUSE_MENU_PATCHES_276)
+            + '}\n'
+        )
+        patched = self.patcher.apply_text("main_068.c", source)
+        self.assertIn(self.patcher.PAUSE_MENU_DECL, patched)
+        expected_ids = {1: 2, 2: 4, 3: 5, 4: 6, 5: 9}
+        for hook_id, _, insertion, tag in self.patcher.PAUSE_MENU_PATCHES_276:
+            with self.subTest(site=hook_id):
+                self.assertIn(f"d3_pause_entry_shown({expected_ids[hook_id]})", patched)
+                self.assertIn(insertion, patched)
+                self.assertEqual(patched.count(tag), 1)
+        self.assertEqual(self.patcher._pause_menu_applied, {i: 1 for i in range(1, 6)})
+        self._mark_all_required_coverage()
+        self.patcher.check_applied()
+
+    def test_pause_menu_gates_reject_missing_duplicate_and_unexpected_call_layouts(self):
+        self.patcher._pause_menu_applied = {}
+        anchors = [anchor for _, anchor, _, _ in self.patcher.PAUSE_MENU_PATCHES_276]
+        missing = '#include "cpu.h"\n' + self.patcher.PAUSE_MENU_ENTRY + "\n" + "".join(anchors[:-1]) + '}\n'
+        with self.assertRaisesRegex(SystemExit, "pause-menu site 5 call anchor is missing or ambiguous"):
+            self.patcher.apply_text("main_068.c", missing)
+        duplicated = '#include "cpu.h"\n' + self.patcher.PAUSE_MENU_ENTRY + "\n" + anchors[0] + anchors[0] + "".join(anchors[1:]) + '}\n'
+        with self.assertRaisesRegex(SystemExit, "pause-menu site 1 call anchor is missing or ambiguous"):
+            self.patcher.apply_text("main_068.c", duplicated)
+        unexpected = '#include "cpu.h"\n' + self.patcher.PAUSE_MENU_ENTRY + "\n" + anchors[0].replace("f_700021f780", "f_700021f781") + "".join(anchors[1:]) + '}\n'
+        with self.assertRaisesRegex(SystemExit, "pause-menu site 1 has an unexpected generated layout"):
+            self.patcher.apply_text("main_068.c", unexpected)
+
+    def test_pause_menu_generation_coverage_rejects_duplicates(self):
+        self._mark_all_required_coverage()
+        self.patcher._pause_menu_applied[3] = 2
+        with self.assertRaisesRegex(SystemExit, r"pause-menu coverage .* non_single=\[3\]"):
+            self.patcher.check_applied()
+
     def test_offline_season_initialized_gate_wraps_original_instruction(self):
         source = (
             '#include "cpu.h"\n'
@@ -425,6 +548,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher._applied = True
         self.patcher._season_entries_applied = {1, 2}
         self.patcher._menu_applied = True
@@ -438,6 +562,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._tick_applied = True
         self.patcher._ui_sound_applied = True
         self.patcher._ui_play_applied = True
+        self.patcher._pause_menu_applied = {i: 1 for i in range(1, 6)}
         self.patcher.check_applied()
 
     def test_offline_season_initialized_gate_rejects_missing_or_changed_instruction(self):
@@ -528,6 +653,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = 1
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher._applied = True
         self.patcher._season_entries_applied = {1, 2}
         self.patcher._season_init_applied = 1
@@ -542,6 +668,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._tick_applied = True
         self.patcher._ui_sound_applied = True
         self.patcher._ui_play_applied = True
+        self.patcher._pause_menu_applied = {i: 1 for i in range(1, 6)}
         self.patcher.check_applied()
 
     def test_offline_season_created_gate_requires_full_generation_coverage(self):
@@ -808,15 +935,43 @@ class D3SeasonPatch276Tests(unittest.TestCase):
             self.patcher.check_applied()
 
     def test_instant_enchant_variant_has_exact_original_and_replacement_words(self):
-        self.assertEqual(self.patcher.D3_VARIANT_SITES, {0x1DCFA4: (0x1101E108, (0x11000508,))})
+        self.assertEqual(
+            self.patcher.D3_VARIANT_SITES,
+            {
+                0x40F9B0: (0x11025908, (0x11001508,)),
+                0x1DCFA4: (0x1101E108, (0x11000508,)),
+            },
+        )
         self.patcher.note_variant_applied(0x1DCFA4)
         self.assertTrue(self.patcher._instant_enchant_applied)
         with self.assertRaisesRegex(SystemExit, "rendered more than once"):
             self.patcher.note_variant_applied(0x1DCFA4)
 
-    def test_instant_enchant_variant_rejects_unexpected_site(self):
+    def test_blacksmith_instant_craft_variant_has_exact_words_and_single_coverage(self):
+        self.patcher.note_variant_applied(0x40F9B0)
+        self.assertTrue(self.patcher._instant_craft_applied)
+        with self.assertRaisesRegex(SystemExit, "blacksmith instant-craft.*rendered more than once"):
+            self.patcher.note_variant_applied(0x40F9B0)
+
+    def test_blacksmith_instant_craft_variant_evidence_matches_both_builds(self):
+        evidence = json.loads((ROOT / "ida_verified_blacksmith_craft_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["source_build_id_277"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["site"]["offset_277"], "0x40fa20")
+        self.assertEqual(evidence["site"]["offset_276"], "0x40f9b0")
+        self.assertEqual(evidence["site"]["instruction_276"], evidence["site"]["instruction_277"])
+        self.assertEqual(evidence["site"]["original_word_276"], "0x11025908")
+        self.assertIn("offsets_patch_only.inl:168", evidence["cross_checks"]["d3hack"]["source"])
+        rows = [row for row in json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))["entries"]
+                if row.get("address_277", "").lower() == "0x40fa20"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["address_276"].lower(), "0x40f9b0")
+        self.assertEqual(rows[0]["confidence_status"], "unique")
+        self.assertEqual(rows[0]["match_method"], "semantic_ida_exact")
+
+    def test_instant_variant_rejects_unexpected_site(self):
         with self.assertRaisesRegex(SystemExit, "unexpected instruction-variant site"):
-            self.patcher.note_variant_applied(0x40FA20)
+            self.patcher.note_variant_applied(0xDEADBEEF)
 
     def test_instant_enchant_variant_requires_full_generation_coverage(self):
         self.patcher._applied = True
@@ -840,6 +995,12 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._ui_sound_applied = True
         self.patcher._ui_play_applied = True
         with self.assertRaisesRegex(SystemExit, "instant-enchant instruction-variant target was not rendered"):
+            self.patcher.check_applied()
+
+    def test_blacksmith_instant_craft_variant_requires_full_generation_coverage(self):
+        self._mark_all_required_coverage()
+        self.patcher._instant_craft_applied = False
+        with self.assertRaisesRegex(SystemExit, "blacksmith instant-craft instruction-variant target was not rendered"):
             self.patcher.check_applied()
 
     def test_menu_visibility_patch_inserts_runtime_override_and_declaration(self):
@@ -874,6 +1035,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_menu_label_patch_maps_entry_id_and_declares_runtime_api(self):
@@ -907,6 +1069,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_menu_label_patch_requires_full_generation_coverage(self):
@@ -953,6 +1116,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_menu_button_patch_rejects_missing_dispatch_anchor(self):
@@ -1054,6 +1218,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_options_tab_hooks_require_both_sites(self):
@@ -1097,6 +1262,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_map_hint_patch_rejects_missing_zoom_target(self):
@@ -1148,6 +1314,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher._applied = True
         self.patcher._menu_applied = True
         self.patcher._menu_label_applied = True
@@ -1177,6 +1344,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         with self.assertRaisesRegex(SystemExit, "native inflate_fast target was not found"):
             self.patcher.check_applied()
 
@@ -1209,6 +1377,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_world_step_tick_hook_inserts_runtime_marker(self):
@@ -1258,6 +1427,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_online_status_hooks_require_all_reference_sites(self):
@@ -1309,6 +1479,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_offline_season_entry_hooks_short_circuit_only_with_season_configured(self):
@@ -1339,6 +1510,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._game_common_gate_applied = True
         self.patcher._season_service_applied = {1, 2}
         self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
     def test_offline_season_entry_coverage_requires_both_hooks(self):

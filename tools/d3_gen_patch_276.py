@@ -1,10 +1,9 @@
 """Narrow, fail-closed patch set for Diablo III main 2.7.6.
 
-Only thirty narrowly verified patches are enabled here: two offline-season hero entry
+Only individually verified patches are enabled here: two offline-season hero entry
 hooks, the season-initialized gate, the season-created value, the hero season-confirmation
 callback, the GameCommonData seasonal gate, season service/state queries, and the second
-SeasonDropUnlock check; SeasonDropUnlock;
-three main-menu hooks; Multiplayer/Privacy
+SeasonDropUnlock check; five pause-menu callpoints; three main-menu hooks; Multiplayer/Privacy
 tab filters; six online-status display sites; four map-hint calls scoped to the corroborated
 `0x3E7250` handler; native zlib inflate-fast entry/check hooks; the world-step tick marker; and two
 UI-sound observation hooks. Each target is required during full generation; branch labels are
@@ -96,7 +95,25 @@ GAME_COMMON_GATE_PATCHED_ANCHOR = (
     + f"    }}  {GAME_COMMON_GATE_TAG}\n"
     + GAME_COMMON_GATE_SUFFIX
 )
+PAUSE_MENU_ENTRY = "void f_700021f480(Cpu *c) {"
+PAUSE_MENU_DECL = "int d3_pause_entry_shown(int id);  /* d3_gen_patch_276.py */\n"
+PAUSE_MENU_PATCHES_276 = tuple(
+    (
+        hook_id,
+        f"    c->x[30] = 0x{ret:010x}ull; f_700021f780(c);\n",
+        f"    if (d3_pause_entry_shown({menu_id})) {{ c->x[30] = 0x{ret:010x}ull; f_700021f780(c); }}  /* d3_gen_patch_276.py: pause menu {hook_id} */\n",
+        f"/* d3_gen_patch_276.py: pause menu {hook_id} */",
+    )
+    for hook_id, ret, menu_id in (
+        (1, 0x700021F55C, 2),
+        (2, 0x700021F610, 4),
+        (3, 0x700021F65C, 5),
+        (4, 0x700021F6A4, 6),
+        (5, 0x700021F704, 9),
+    )
+)
 D3_VARIANT_SITES = {
+    0x40F9B0: (0x11025908, (0x11001508,)),  # blacksmith craft timer: 150 ticks -> 5, verified 2.7.6 site
     0x1DCFA4: (0x1101E108, (0x11000508,)),  # instant-enchant ADD W8, W8, #1 when the craft cheat is enabled
 }
 SEASON_SERVICE_PATCHES = (
@@ -239,6 +256,8 @@ _season_drop2_applied = False
 _game_common_gate_applied = 0
 _season_service_applied = set()
 _instant_enchant_applied = False
+_instant_craft_applied = False
+_pause_menu_applied = {}
 _menu_applied = False
 _menu_label_applied = False
 _menu_button_applied = 0
@@ -253,13 +272,18 @@ _ui_play_applied = False
 
 
 def note_variant_applied(offset: int) -> None:
-    """Record a 2.7.6 instruction variant rendered by the generator."""
-    global _instant_enchant_applied
-    if offset != 0x1DCFA4:
+    """Record a verified 2.7.6 instruction variant rendered by the generator."""
+    global _instant_enchant_applied, _instant_craft_applied
+    if offset == 0x1DCFA4:
+        if _instant_enchant_applied:
+            raise SystemExit("d3_gen_patch_276: instant-enchant instruction-variant site was rendered more than once")
+        _instant_enchant_applied = True
+    elif offset == 0x40F9B0:
+        if _instant_craft_applied:
+            raise SystemExit("d3_gen_patch_276: blacksmith instant-craft instruction-variant site was rendered more than once")
+        _instant_craft_applied = True
+    else:
         raise SystemExit(f"d3_gen_patch_276: unexpected instruction-variant site {offset:#x}")
-    if _instant_enchant_applied:
-        raise SystemExit("d3_gen_patch_276: instant-enchant instruction-variant site was rendered more than once")
-    _instant_enchant_applied = True
 
 
 def _function_region(text: str, position: int):
@@ -290,6 +314,7 @@ def _validate_target(fn: str, text: str, position: int) -> None:
 def apply_text(fn: str, text: str) -> str:
     """Apply verified semantic patches to their generated C chunks."""
     global _applied, _season_entries_applied, _season_init_applied, _season_created_applied, _season_confirm_applied, _season_drop2_applied, _game_common_gate_applied, _season_service_applied
+    global _instant_enchant_applied, _instant_craft_applied, _pause_menu_applied
     global _menu_applied, _menu_label_applied, _menu_button_applied, _map_hints_applied
     global _inflate_applied, _inflate_check_applied, _tick_applied, _ui_sound_applied, _ui_play_applied
     if TAG in text:
@@ -492,6 +517,46 @@ def apply_text(fn: str, text: str) -> str:
         _game_common_gate_applied += 1
     elif GAME_COMMON_GATE_CONDITION in text or GAME_COMMON_GATE_TAG in text:
         raise SystemExit(f"d3_gen_patch_276: {fn}: GameCommonData seasonal-gate instruction appeared outside its verified function")
+
+    for hook_id, anchor, insertion, tag in PAUSE_MENU_PATCHES_276:
+        return_assignment = anchor.split(";", 1)[0]
+        if tag in text:
+            if text.count(tag) != 1 or text.count(insertion) != 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} tag/layout is duplicated or incomplete")
+            if text.count(PAUSE_MENU_ENTRY) != 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu function entry is missing or ambiguous")
+            region = _function_region(text, text.find(PAUSE_MENU_ENTRY))
+            if region is None or not (region[0] <= text.find(insertion) < region[1]):
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} escaped its verified function")
+            _pause_menu_applied[hook_id] = _pause_menu_applied.get(hook_id, 0) + 1
+            continue
+        if PAUSE_MENU_ENTRY in text:
+            if text.count(PAUSE_MENU_ENTRY) != 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu function entry is ambiguous")
+            position = text.find(PAUSE_MENU_ENTRY)
+            region = _function_region(text, position)
+            if region is None:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} call anchor is outside its verified function")
+            anchor_count = text.count(anchor)
+            if anchor_count > 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} call anchor is missing or ambiguous")
+            if anchor_count == 0:
+                if return_assignment in text:
+                    raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} has an unexpected generated layout/function")
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} call anchor is missing or ambiguous")
+            start, end = region
+            if not (start <= text.find(anchor) < end):
+                raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} call is outside its verified function")
+            text = text.replace(anchor, insertion, 1)
+            include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+            if PAUSE_MENU_DECL not in text:
+                if include:
+                    text = text[:include.end()] + PAUSE_MENU_DECL + text[include.end():]
+                else:
+                    raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place pause-menu declaration after includes")
+            _pause_menu_applied[hook_id] = _pause_menu_applied.get(hook_id, 0) + 1
+        elif return_assignment in text or tag in text:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: pause-menu site {hook_id} has an unexpected generated layout/function")
 
     for hook_id, entry, insertion, tag in SEASON_SERVICE_PATCHES:
         if tag in text:
@@ -803,3 +868,13 @@ def check_applied() -> None:
         raise SystemExit(f"d3_gen_patch_276: season service target(s) {missing} were not found in generated main C")
     if not _instant_enchant_applied:
         raise SystemExit("d3_gen_patch_276: instant-enchant instruction-variant target was not rendered")
+    if not _instant_craft_applied:
+        raise SystemExit("d3_gen_patch_276: blacksmith instant-craft instruction-variant target was not rendered")
+    expected_pause_sites = set(range(1, 6))
+    missing_pause_sites = expected_pause_sites - set(_pause_menu_applied)
+    duplicate_pause_sites = sorted(site for site, count in _pause_menu_applied.items() if count != 1)
+    if missing_pause_sites or duplicate_pause_sites or set(_pause_menu_applied) != expected_pause_sites:
+        raise SystemExit(
+            f"d3_gen_patch_276: pause-menu coverage missing={sorted(missing_pause_sites)}, "
+            f"non_single={duplicate_pause_sites}, expected exactly sites {sorted(expected_pause_sites)}"
+        )

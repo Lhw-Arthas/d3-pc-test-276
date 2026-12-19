@@ -125,12 +125,109 @@ def check_sources(workspace: Path) -> list[str]:
 
     _check(f'BUILD_ID = "{EXPECTED_IDS["d3_2_7_6"]}"' in patch_276_py,
            "2.7.6 patcher must guard its expected build ID")
+    craft_evidence = json.loads(_read(workspace / "ida_verified_blacksmith_craft_276.json"))
+    craft_site = craft_evidence.get("site", {})
+    _check(craft_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           craft_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           craft_evidence.get("analysis_base") == "0x7100000000" and
+           craft_site.get("offset_277", "").lower() == "0x40fa20" and
+           craft_site.get("ida_va_277", "").lower() == "0x710040fa20" and
+           craft_site.get("offset_276", "").lower() == "0x40f9b0" and
+           craft_site.get("ida_va_276", "").lower() == "0x710040f9b0" and
+           craft_site.get("instruction_277") == "ADD W8, W8, #0x96" and
+           craft_site.get("instruction_276") == "ADD W8, W8, #0x96" and
+           craft_site.get("original_word_277") == "0x11025908" and
+           craft_site.get("original_word_276") == "0x11025908" and
+           craft_site.get("replacement_word") == "0x11001508" and
+           "offsets_patch_only.inl:168" in craft_evidence.get("cross_checks", {}).get("d3hack", {}).get("source", ""),
+           "blacksmith instant-craft mapping must bind both build IDs, instruction context and d3hack evidence")
+    pause_evidence = json.loads(_read(workspace / "ida_verified_pause_menu_276.json"))
+    pause_sites = pause_evidence.get("sites", [])
+    pause_expected = {
+        ("0x21f55c", 2, "Console:NetworkOptions"),
+        ("0x21f610", 4, "Console:Challenges"),
+        ("0x21f65c", 5, "Console:Leaderboards"),
+        ("0x21f6a4", 6, "ConsoleSeasonJourney:Title"),
+        ("0x21f704", 9, "Console:ConnectToDemonwareSwitch"),
+    }
+    _check(pause_evidence.get("build_ids", {}).get("2.7.6") == EXPECTED_IDS["d3_2_7_6"] and
+           pause_evidence.get("build_ids", {}).get("2.7.7") == EXPECTED_IDS["d3_2_7_7"] and
+           pause_evidence.get("analysis_base") == "0x7100000000" and
+           pause_evidence.get("function", {}).get("module_offset", "").lower() == "0x21f480" and
+           len(pause_sites) == 5 and
+           {(site.get("offset_276", "").lower(), site.get("menu_id"), site.get("label")) for site in pause_sites} == pause_expected and
+           all(site.get("offset_276", "").lower() == site.get("offset_277", "").lower() and
+               int(site["ida_va_276"], 16) == 0x7100000000 + int(site["offset_276"], 16) for site in pause_sites) and
+           "not claimed" in pause_evidence.get("cross_checks", {}).get("d3_pc_test", "") and
+           "not claimed" in pause_evidence.get("cross_checks", {}).get("d3hack", ""),
+           "pause-menu evidence must bind the five IDs/labels across the two exact main builds without overstating sources")
+    address_mapping = json.loads(_read(workspace / "addr_map_277_to_276.json"))
+    mapping_rows = {row.get("address_277", "").lower(): row for row in address_mapping.get("entries", [])}
+    _check(all(mapping_rows.get(offset, {}).get("address_276", "").lower() == offset and
+               mapping_rows.get(offset, {}).get("match_method") == "ida_semantic_context" and
+               "ida_verified_pause_menu_276.json" in mapping_rows.get(offset, {}).get("cross_checks", {}).get("ida_276_277", [])
+               for offset, _, _ in pause_expected),
+           "all pause-menu return offsets must be marked as two-build semantic mappings")
+    closing_evidence = json.loads(_read(workspace / "ida_verified_f_closing_276.json"))
+    closing_row = mapping_rows.get("0x8db530", {})
+    _check(closing_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           closing_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           closing_evidence.get("site", {}).get("offset_277", "").lower() == "0x8db530" and
+           closing_evidence.get("site", {}).get("offset_276", "").lower() == "0x8db430" and
+           closing_evidence.get("site", {}).get("referencing_table_slot_offset", "").lower() == "0x10ffa40" and
+           "same table slot" in closing_evidence.get("cross_checks", {}).get("ida_276_277", "") and
+           closing_row.get("address_276", "").lower() == "0x8db430" and
+           closing_row.get("confidence_status") == "unique" and
+           closing_row.get("match_method") == "ida_semantic_context" and
+           "ida_verified_f_closing_276.json" in closing_row.get("cross_checks", {}).get("ida_276_277", []),
+           "F_CLOSING mapping must bind its two-build semantic/table-slot evidence")
+    warp_evidence = json.loads(_read(workspace / "ida_verified_player_warp_276.json"))
+    warp_row = mapping_rows.get("0x8c18d0", {})
+    _check(warp_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           warp_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           warp_evidence.get("site", {}).get("offset_277", "").lower() == "0x8c18d0" and
+           warp_evidence.get("site", {}).get("offset_276", "").lower() == "0x8c17d0" and
+           warp_evidence.get("site", {}).get("referencing_table_slot_offset", "").lower() == "0x10fe770" and
+           "same main+0x10FE770" in warp_evidence.get("cross_checks", {}).get("ida_276_277", "") and
+           warp_row.get("address_276", "").lower() == "0x8c17d0" and
+           warp_row.get("confidence_status") == "unique" and
+           warp_row.get("match_method") == "ida_semantic_context" and
+           "ida_verified_player_warp_276.json" in warp_row.get("cross_checks", {}).get("ida_276_277", []),
+           "PlayerWarpToWaypoint mapping must bind its two-build semantic/table-slot evidence")
+    pubfile_evidence = json.loads(_read(workspace / "ida_verified_pubfile_done_276.json"))
+    pubfile_row = mapping_rows.get("0x70850", {})
+    _check(pubfile_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           pubfile_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           pubfile_evidence.get("site", {}).get("offset_277", "").lower() == "0x70850" and
+           pubfile_evidence.get("site", {}).get("offset_276", "").lower() == "0x70850" and
+           pubfile_evidence.get("site", {}).get("caller_callback_setup_offset", "").lower() == "0x66b90" and
+           pubfile_evidence.get("site", {}).get("alternate_candidate_offset_276", "").lower() == "0x70ec0" and
+           "same main+0x66B90" in pubfile_evidence.get("cross_checks", {}).get("ida_276_277", "") and
+           pubfile_row.get("address_276", "").lower() == "0x70850" and
+           pubfile_row.get("confidence_status") == "unique" and
+           pubfile_row.get("match_method") == "ida_semantic_context" and
+           "ida_verified_pubfile_done_276.json" in pubfile_row.get("cross_checks", {}).get("ida_276_277", []),
+           "publisher-file callback mapping must bind its two-build semantic/site evidence")
+    pause_runtime = _read(workspace / "runtime/hle/d3_menu.c")
+    _check('PAUSE_MENU_ENTRY = "void f_700021f480(Cpu *c) {"' in patch_276_py and
+           "PAUSE_MENU_PATCHES_276 = tuple(" in patch_276_py and
+           "int d3_pause_entry_shown(int id);" in patch_276_py and
+           "pause-menu site {hook_id} call anchor is missing or ambiguous" in patch_276_py and
+           "pause-menu site {hook_id} has an unexpected generated layout/function" in patch_276_py and
+           "pause-menu coverage missing=" in patch_276_py and
+           "expected exactly sites {sorted(expected_pause_sites)}" in patch_276_py and
+           "d3_pause_entry_shown(int id)" in pause_runtime,
+           "pause-menu patches must use the verified function, helper, and complete fail-closed coverage")
     _check("D3_VARIANT_SITES = {" in patch_276_py and
+           "0x40F9B0: (0x11025908, (0x11001508,))" in patch_276_py and
            "0x1DCFA4: (0x1101E108, (0x11000508,))" in patch_276_py and
            "def note_variant_applied(offset: int)" in patch_276_py and
+           "unexpected instruction-variant site" in patch_276_py and
+           "blacksmith instant-craft instruction-variant site was rendered more than once" in patch_276_py and
+           "blacksmith instant-craft instruction-variant target was not rendered" in patch_276_py and
            "instant-enchant instruction-variant target was not rendered" in patch_276_py and
            "if D3_PATCH and hasattr(D3_PATCH, 'note_variant_applied')" in gen_py,
-           "2.7.6 instant-enchant variant must be exact-word checked and generation-covered")
+           "2.7.6 instruction variants must be exact-word checked and individually generation-covered")
     _check("tools/d3_gen_patch_276.py" in makefile and "'d3_gen_patch_276'" in lasgen_spec,
            "2.7.6 patcher must be included in GameLib identity and frozen generator imports")
     _check("int d3_mods_season(void);" in mods_h and bool(re.search(r"int\s+d3_mods_season\s*\(void\)\s*\{", mods_c)),
