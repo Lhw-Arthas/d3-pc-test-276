@@ -42,7 +42,8 @@ const GameVersion *game_version_of(const char *game_dir);
 const char *game_release_label(const char *exefs_dir, char *buf, size_t size);
 // Selects the address table for the game files in game_dir and logs the version. false: why says what's wrong.
 bool game_version_select(const char *game_dir, char *why, size_t why_size);
-// true when the selected game is a D3 build (only 2.7.7 is currently accepted; 2.7.6 is recognized but rejected pending validated mappings).
+// true when the selected game is a D3 build. 2.7.6 is accepted for direct migration diagnostics, but logs a warning
+// because its runtime/HLE address mappings remain incomplete.
 bool game_is_d3(void);
 bool game_is_d3_276(void);
 bool game_is_d3_277(void);

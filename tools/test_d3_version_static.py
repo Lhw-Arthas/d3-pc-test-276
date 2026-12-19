@@ -79,6 +79,38 @@ class WorkspaceChecks(unittest.TestCase):
             with self.subTest(path=path):
                 check_main_nso(path, bid)
 
+    def test_276_runtime_is_directly_allowed_with_visible_warning(self):
+        source = (ROOT / "runtime/game_addresses.c").read_text(encoding="utf-8")
+        block = source[source.index('if (!strcmp(v->key, "d3_2_7_6"))'):source.index('g_version = v;')]
+        self.assertIn('runtime/HLE address mappings are not fully validated', block)
+        self.assertNotIn('return false;', block)
+        self.assertNotIn('D3_ALLOW_276_UNVALIDATED', source)
+
+    def test_music_volume_routes_channelcontrol_for_both_d3_builds(self):
+        evidence = json.loads((ROOT / "ida_verified_music_volume_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id_277"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        setup = evidence["sites"]["music_group_setup"]
+        self.assertEqual(setup["offset_277"], "0x31c1a0")
+        self.assertEqual(setup["offset_276"], "0x31c1a0")
+        wrapper = evidence["sites"]["channelcontrol_setvolume_wrapper"]
+        self.assertEqual((wrapper["offset_277"], wrapper["offset_276"]), ("0xa4d720", "0xa4d620"))
+        implementation = evidence["sites"]["channelcontrol_setvolume_impl"]
+        self.assertEqual((implementation["offset_277"], implementation["offset_276"]), ("0xa4e050", "0xa4df50"))
+        self.assertIn("same main+0x31C1A0", evidence["cross_checks"]["ida_276_277"])
+        source = (ROOT / "runtime/hle/d3_volume.c").read_text(encoding="utf-8")
+        self.assertIn("extern bool game_is_d3_276(void);", source)
+        self.assertIn("D3_CHANNELCONTROL_SETVOLUME_277 0x7000a4e050ull", source)
+        self.assertIn("D3_CHANNELCONTROL_SETVOLUME_276 0x7000a4df50ull", source)
+        self.assertIn("return game_is_d3_276() ? D3_CHANNELCONTROL_SETVOLUME_276 : D3_CHANNELCONTROL_SETVOLUME_277;", source)
+        self.assertIn("guest_call(c, d3_channelcontrol_setvolume())", source)
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        for source_offset, target_offset in (("0x31c1a0", "0x31c1a0"), ("0xa4d720", "0xa4d620"), ("0xa4e050", "0xa4df50")):
+            self.assertEqual(rows[source_offset]["address_276"].lower(), target_offset)
+            self.assertEqual(rows[source_offset]["match_method"], "ida_semantic_context")
+            self.assertIn("ida_verified_music_volume_276.json", rows[source_offset]["cross_checks"]["ida_276_277"])
+
     def test_windows_only_workflow_is_manual_and_does_not_require_a_tag(self):
         workflow = (ROOT / ".github/workflows/windows-only.yml").read_text(encoding="utf-8")
         jobs = workflow.split("jobs:", 1)[1]

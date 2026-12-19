@@ -1,7 +1,7 @@
-"""Static regression checks for Diablo III build-ID recognition and fail-closed selection.
+"""Static regression checks for Diablo III build-ID recognition and version selection.
 
 This checks source invariants and, when supplied, local ExeFS main NSO headers. It does not
-import the game generator, generate code, or claim 2.7.6 runtime support.
+import the game generator, generate code, or claim that 2.7.6 runtime mappings are complete.
 """
 from __future__ import annotations
 
@@ -208,6 +208,29 @@ def check_sources(workspace: Path) -> list[str]:
            pubfile_row.get("match_method") == "ida_semantic_context" and
            "ida_verified_pubfile_done_276.json" in pubfile_row.get("cross_checks", {}).get("ida_276_277", []),
            "publisher-file callback mapping must bind its two-build semantic/site evidence")
+    volume_evidence = json.loads(_read(workspace / "ida_verified_music_volume_276.json"))
+    volume_rows = {row.get("address_277", "").lower(): row for row in address_mapping.get("entries", [])}
+    volume_sites = volume_evidence.get("sites", {})
+    _check(volume_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           volume_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           volume_sites.get("music_group_setup", {}).get("offset_277", "").lower() == "0x31c1a0" and
+           volume_sites.get("music_group_setup", {}).get("offset_276", "").lower() == "0x31c1a0" and
+           volume_sites.get("channelcontrol_setvolume_wrapper", {}).get("offset_277", "").lower() == "0xa4d720" and
+           volume_sites.get("channelcontrol_setvolume_wrapper", {}).get("offset_276", "").lower() == "0xa4d620" and
+           volume_sites.get("channelcontrol_setvolume_impl", {}).get("offset_277", "").lower() == "0xa4e050" and
+           volume_sites.get("channelcontrol_setvolume_impl", {}).get("offset_276", "").lower() == "0xa4df50" and
+           "same main+0x31C1A0" in volume_evidence.get("cross_checks", {}).get("ida_276_277", "") and
+           all(volume_rows.get(source, {}).get("address_276", "").lower() == target and
+               volume_rows.get(source, {}).get("match_method") == "ida_semantic_context" and
+               "ida_verified_music_volume_276.json" in volume_rows.get(source, {}).get("cross_checks", {}).get("ida_276_277", [])
+               for source, target in (("0x31c1a0", "0x31c1a0"), ("0xa4d720", "0xa4d620"), ("0xa4e050", "0xa4df50"))),
+           "music-volume mappings must bind two-build IDA evidence and version-specific call targets")
+    volume_c = _read(workspace / "runtime/hle/d3_volume.c")
+    _check("D3_CHANNELCONTROL_SETVOLUME_276 0x7000a4df50ull" in volume_c and
+           "D3_CHANNELCONTROL_SETVOLUME_277 0x7000a4e050ull" in volume_c and
+           "return game_is_d3_276() ? D3_CHANNELCONTROL_SETVOLUME_276 : D3_CHANNELCONTROL_SETVOLUME_277;" in volume_c and
+           "guest_call(c, d3_channelcontrol_setvolume())" in volume_c,
+           "music volume HLE must route ChannelControl::setVolume by D3 build")
     pause_runtime = _read(workspace / "runtime/hle/d3_menu.c")
     _check('PAUSE_MENU_ENTRY = "void f_700021f480(Cpu *c) {"' in patch_276_py and
            "PAUSE_MENU_PATCHES_276 = tuple(" in patch_276_py and
@@ -410,20 +433,18 @@ def check_sources(workspace: Path) -> list[str]:
            "setup must prefer the still-supported 2.7.7 runtime if both updates are present")
 
 
-    reject = re.search(r'if\s*\(\s*!strcmp\s*\(\s*v->key\s*,\s*"d3_2_7_6"\s*\)\s*\)\s*\{(?P<body>.*?)\n\s*\}', runtime_c, re.S)
-    _check(reject is not None and "return false;" in reject.group("body"),
-           "2.7.6 must be explicitly rejected in game_version_select")
-    reject_at = reject.start()
-    return_at = runtime_c.index("return false;", reject.start(), reject.end())
-    assignments = [m.start() for m in re.finditer(r"\b(?:g_version|g_ga)\s*=", runtime_c)]
-    _check(all(pos > return_at for pos in assignments),
-           "g_version/g_ga must not be assigned before the 2.7.6 fail-closed return")
-    _check("g_version = v;" in runtime_c and "g_ga = v->addrs;" in runtime_c,
-           "accepted-version assignments were not found after the 2.7.6 rejection")
+    accepted_d3_276 = re.search(r'if\s*\(\s*!strcmp\s*\(\s*v->key\s*,\s*"d3_2_7_6"\s*\)\s*\)\s*\{(?P<body>.*?)\n\s*\}', runtime_c, re.S)
+    _check(accepted_d3_276 is not None and
+           "return false;" not in accepted_d3_276.group("body") and
+           "runtime/HLE address mappings are not fully validated" in accepted_d3_276.group("body"),
+           "2.7.6 must be directly accepted with an explicit incomplete-mapping warning")
+    _check("g_version = v;" in runtime_c and "g_ga = v->addrs;" in runtime_c and
+           accepted_d3_276.start() < runtime_c.index("g_version = v;"),
+           "accepted-version assignments were not found after 2.7.6 recognition")
     return [
         "source IDs: full 40-hex-digit values match expected 2.7.6/2.7.7 IDs",
         "NSO representation: runtime uses 20 ID bytes from the 32-byte field; Python reads the full field",
-        "version APIs match; 2.7.6 runtime rejection precedes address-table assignment; setup accepts exact 2.7.6/2.7.7 IDs with separate RomFS checks",
+        "version APIs match; 2.7.6 is directly accepted with an explicit incomplete-mapping warning; setup accepts exact 2.7.6/2.7.7 IDs with separate RomFS checks",
     ]
 
 

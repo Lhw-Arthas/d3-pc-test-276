@@ -22,6 +22,7 @@
 #include "../settings.h"
 
 extern bool game_is_d3(void);
+extern bool game_is_d3_276(void);
 
 // (the tester 2026-11-15: the Sound effects setting made no difference he could hear - removed; he uses the general Volume.
 // Both changes here are off unless D3_PC_BALANCE=1, kept for trying again.)
@@ -74,7 +75,12 @@ void d3_volume_prefs_read(const char *path, uint64_t addr, int64_t off, int64_t 
 extern void guest_call(Cpu *c, uint64_t addr);
 #define D3_MUSIC_GROUP_PTR 0x700185dce0ull
 #define D3_MUSIC_GROUP_LAST 0x700185dce8ull
-#define D3_CHANNELCONTROL_SETVOLUME 0x7000a4e050ull
+#define D3_CHANNELCONTROL_SETVOLUME_277 0x7000a4e050ull
+#define D3_CHANNELCONTROL_SETVOLUME_276 0x7000a4df50ull
+
+static uint64_t d3_channelcontrol_setvolume(void) {
+    return game_is_d3_276() ? D3_CHANNELCONTROL_SETVOLUME_276 : D3_CHANNELCONTROL_SETVOLUME_277;
+}
 
 static bool music_group_on(void) {
     static int on = -1;
@@ -126,7 +132,7 @@ void d3_music_tick(Cpu *c) {
     save = *c;
     c->x[0] = grp;
     s0_set(c, base * m);
-    guest_call(c, D3_CHANNELCONTROL_SETVOLUME);  // (FMOD ChannelControl::setVolume itself: not through our hook)
+    guest_call(c, d3_channelcontrol_setvolume());  // (FMOD ChannelControl::setVolume itself: not through our hook)
     uint32_t r = (uint32_t)c->x[0];
     *c = save;
     extern uint64_t renderer_present_count(void);

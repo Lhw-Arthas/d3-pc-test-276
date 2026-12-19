@@ -26,8 +26,8 @@ static const GameVersion versions[] = {
 #undef GA_RELEASE
 };
 
-// Recognize D3 build IDs without treating the Zelda address table as a D3 map. D3 2.7.7 currently uses its existing
-// hand-written runtime addresses; 2.7.6 is rejected by game_version_select until its runtime mappings are validated.
+// Recognize D3 build IDs without treating the Zelda address table as a D3 map. D3 versions use hand-written runtime
+// addresses; 2.7.6 is accepted for direct diagnostics while its mappings are being completed.
 static GameAddrs ga_d3_zero;
 static uint8_t ga_d3_scratch[1 << 20] __attribute__((aligned(4096)));
 static const GameVersion d3_versions[] = {
@@ -99,11 +99,10 @@ bool game_version_select(const char *game_dir, char *why, size_t why_size) {
                  id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]);
         return false;
     }
-    // Recognition is not address-table support. The D3 2.7.6 build ID is known, but its runtime/HLE/patch address
-    // mappings have not been validated; do not let its D3 classification route 2.7.7 hard-coded hooks into that build.
+    // 2.7.6 is recognized and intentionally allowed for direct migration diagnostics. Its D3-specific runtime/HLE
+    // mappings are still incomplete, so the warning is explicit and must remain visible in the startup log.
     if (!strcmp(v->key, "d3_2_7_6")) {
-        snprintf(why, why_size, "Diablo III 2.7.6 is recognized, but its runtime address mappings are not validated yet");
-        return false;
+        LOG("[game] warning: Diablo III 2.7.6 runtime/HLE address mappings are not fully validated\n");
     }
     g_version = v;
     if (v->addrs == &ga_d3_zero) {
