@@ -1,24 +1,24 @@
-"""Narrow, fail-closed patch set for Diablo III main 2.7.6.
+"""Build-specific 2.7.6 D3 patch set.
 
-Only individually verified patches are enabled here: two offline-season hero entry
-hooks, the season-initialized gate, the season-created value, the hero season-confirmation
-callback, the GameCommonData seasonal gate, season service/state queries, and the second
-SeasonDropUnlock check; five pause-menu callpoints; three main-menu hooks; Multiplayer/Privacy
-tab filters; six online-status display sites; four map-hint calls scoped to the corroborated
-`0x3E7250` handler; native zlib inflate-fast entry/check hooks; the world-step tick marker; and two
-UI-sound observation hooks. Each target is required during full generation; branch labels are
-validated in-function. This is not a wholesale reference-script port.
+Registers every currently inventoried built-in cheat instruction/inline-C variant after exact original-word checks, plus
+verified direct-return/call-through entry hooks, local Challenge Rift file/reward entries, the isolated God world-init path, and the existing offline-season/UI,
+map-hint and audio patches. Full generation requires each registered cheat variant and entry boundary to appear exactly once.
+The D3 runtime still contains other entry hooks whose 2.7.6 helper-call mappings are not established; those remain disabled.
 """
 import re
 
 BUILD_ID = "9B9E182991F3F5B5F21746646854FA803B6D39A5"
-SEASON_DECL = "int d3_mods_season(void);  /* d3_gen_patch_276.py */\n"
+MOD_ENTRIES = {0x066b10, 0x4edc0, 0x185aa0, 0x185f70, 0x4b8430, 0x4f9720, 0x489210, 0x503cf0, 0x5281b0, 0x775bd0, 0x7763e0, 0x8db430, 0x8127a0, 0x96b3c0, 0x6a4a20, 0x6a5480, 0x4acd00, 0x4acc30, 0x4ace80, 0x4aca90, 0x8a4640}  # includes rift Wait and cosmetics license-revoke hooks.
+SEASON_DECL = (
+    "int d3_mods_season(void);  /* d3_gen_patch_276.py */\n"
+    "int d3_mods_offline_online(void);  /* d3_gen_patch_276.py */\n"
+)
 SEASON_ENTRY_PATCHES = (
     (
         1,
         "void f_7000056b10(Cpu *c) {\n    FN_ENTER(0x7000056b10ull);\n",
-        "    if (d3_mods_season() > 0) { c->x[0] = 1; return; }  /* d3_gen_patch_276.py: signed-in seasonal hero */\n",
-        "/* d3_gen_patch_276.py: signed-in seasonal hero */",
+        "    if (d3_mods_offline_online()) { c->x[0] = 1; return; }  /* d3_gen_patch_276.py: offline season / Challenge Rift */\n",
+        "/* d3_gen_patch_276.py: offline season / Challenge Rift */",
     ),
     (
         2,
@@ -113,8 +113,34 @@ PAUSE_MENU_PATCHES_276 = tuple(
     )
 )
 D3_VARIANT_SITES = {
-    0x40F9B0: (0x11025908, (0x11001508,)),  # blacksmith craft timer: 150 ticks -> 5, verified 2.7.6 site
-    0x1DCFA4: (0x1101E108, (0x11000508,)),  # instant-enchant ADD W8, W8, #1 when the craft cheat is enabled
+    0x9E3250: (0x1E380018, (0x52800018,)),
+    0x7396D0: (0x1E28CD20, (0x1E2703E0,)), 0x7F8960: (0x14000002, (0x2A0003E0,)),
+    0x9BC53C: (0x1E20CD08, (0x1E2703E8,)), 0x9BC828: (0x1E20CD08, (0x1E2703E8,)),
+    0x20636C: (0x1E213800, (0xD503201F,)), 0x40F9B0: (0x11025908, (0x11001508,)),
+    0x1DCFA4: (0x1101E108, (0x11000508,)),
+    0x236D20: (0x321E0FE8, (0x52800008,)), 0x236D24: (0x52801689, (0x52800009,)),
+    0x236D28: (0x321D0FEA, (0x5280000A,)), 0x236D30: (0x321C0FE8, (0x52800008,)),
+    0x8818D4: (0xF9005BE0, (0xF9005BFA,)), 0x235840: (0xB9004513, (0xB900451F,)),
+    0x2350C0: (0x540007CB, (0xD503201F,)), 0x6A2A9C: (0xEB08035F, (0xF100075F,)),
+    0x882C0C: (0x340000C0, ((1, 'if ((uint32_t)c->x[0] == 0 || c->x[25] != 0) { goto L_7000882c24; }'),)),
+    0x8874D0: (0xD101C3FF, (0xD65F03C0,)),
+    0x8716A8: (0x540001C9, ((1, '{ extern int d3_mods_pet_keep(Cpu *c); if (COND_LS(c) || d3_mods_pet_keep(c)) { goto L_70008716e0; } }'),)),
+    0x6A4A38: (0x340000C0, (0x14000006,)), 0x6A5520: (0x372002A8, (0xD503201F,)),
+    0x6A255C: (0xBC685928, (0x1E2E1008,)),
+    0x349B98: (0xBD406662, ((1, '{ union { uint32_t u; float f; } e = {LD32(c->x[19] + 0x64ull)}, d = {LD32(c->x[19] + 0x68ull)}; uint64_t cb_ = LD64(c->x[19] + 0xd0ull); if (!LD32(c->x[19] + 0x6cull) && e.f > 0.0f && d.f > e.f && (cb_ == 0x700019dab0ull || cb_ == 0x700019dc60ull)) e.u = d.u; c->v[2] = e.u; }'),)),
+    0x7DF958: (0x2A0003F6, ((1, 'c->x[22] = (uint32_t)c->x[0]; c->x[0] = 150; c->x[23] = (uint32_t)(150u - (uint32_t)c->x[22]);'),)),
+    0x47AD0C: (0x97FFFF41, (0xD503201F,)), 0x844BE4: (0x2A1F03E3, (0x52807CE3,)),
+    0x4FB9E4: (0x540002E0, (0x14000017,)), 0x97F55C: (0x528BF529, (0x528F78E9,)),
+    0x97F560: (0x72AB0C69, (0x72ABB289,)), 0x0BB550: (0xB9404789, (0x52801FE9,)),
+    0x504C78: (0x2A1403E0, (0x12800000,)),
+    0x88F82C: (0x340000C8, (0xD503201F,)), 0x88F834: (0x340009C8, (0xD503201F,)),
+    0x88F83C: (0x54000C6C, (0x14000063,)), 0x88F9C4: (0x5400010D, (0xD503201F,)),
+    0x88F9E0: (0x54001A84, (0x140000D4,)),
+    0x4F9F1C: (0x34000520, (0x528000B9,)), 0x4F9F24: (0x7100091F, (0x14000028,)),
+    0x4F98DC: (0x340000A8, (0xD503201F,)), 0x4F98EC: (0x340000C0, (0x14000006,)),
+    0x04EE18: (0x54000EE9, (0x14000001,)), 0x04EF28: (0x54FFF7A8, (0x17FFFFBD,)),
+    0x1BD07C: (0xB9409115, ((1, 'c->x[21] = LD32(c->x[8] + 0x90ull); if ((uint32_t)c->x[21]) { extern int d3_mods_season(void); c->x[21] = (uint32_t)d3_mods_season(); }'),)),
+    0x358A78: (0x6B08001F, ((1, '{ uint32_t hs_ = (uint32_t)c->x[8]; if (hs_) hs_ = (uint32_t)c->x[0]; (void)(subs32(c, (uint32_t)c->x[0], hs_)); }'),)),
 }
 SEASON_SERVICE_PATCHES = (
     (
@@ -255,6 +281,9 @@ _season_confirm_applied = False
 _season_drop2_applied = False
 _game_common_gate_applied = 0
 _season_service_applied = set()
+_variant_sites_applied = set()
+_variant_tracking_started = False
+_portal_cast_applied = False
 _instant_enchant_applied = False
 _instant_craft_applied = False
 _pause_menu_applied = {}
@@ -272,18 +301,21 @@ _ui_play_applied = False
 
 
 def note_variant_applied(offset: int) -> None:
-    """Record a verified 2.7.6 instruction variant rendered by the generator."""
-    global _instant_enchant_applied, _instant_craft_applied
-    if offset == 0x1DCFA4:
-        if _instant_enchant_applied:
-            raise SystemExit("d3_gen_patch_276: instant-enchant instruction-variant site was rendered more than once")
+    """Record every registered 2.7.6 instruction variant exactly once."""
+    global _portal_cast_applied, _instant_enchant_applied, _instant_craft_applied, _variant_tracking_started
+    if offset not in D3_VARIANT_SITES:
+        raise SystemExit(f"d3_gen_patch_276: unexpected instruction-variant site {offset:#x}")
+    if offset in _variant_sites_applied:
+        label = {0x9E3250: "instant-portal", 0x1DCFA4: "instant-enchant", 0x40F9B0: "blacksmith instant-craft"}.get(offset, "instruction-variant")
+        raise SystemExit(f"d3_gen_patch_276: {label} instruction-variant site was rendered more than once")
+    _variant_tracking_started = True
+    _variant_sites_applied.add(offset)
+    if offset == 0x9E3250:
+        _portal_cast_applied = True
+    elif offset == 0x1DCFA4:
         _instant_enchant_applied = True
     elif offset == 0x40F9B0:
-        if _instant_craft_applied:
-            raise SystemExit("d3_gen_patch_276: blacksmith instant-craft instruction-variant site was rendered more than once")
         _instant_craft_applied = True
-    else:
-        raise SystemExit(f"d3_gen_patch_276: unexpected instruction-variant site {offset:#x}")
 
 
 def _function_region(text: str, position: int):
@@ -866,10 +898,20 @@ def check_applied() -> None:
     if _season_service_applied != {1, 2}:
         missing = sorted({1, 2} - _season_service_applied)
         raise SystemExit(f"d3_gen_patch_276: season service target(s) {missing} were not found in generated main C")
+    if not _portal_cast_applied:
+        raise SystemExit("d3_gen_patch_276: instant-portal instruction-variant target was not rendered")
     if not _instant_enchant_applied:
         raise SystemExit("d3_gen_patch_276: instant-enchant instruction-variant target was not rendered")
     if not _instant_craft_applied:
         raise SystemExit("d3_gen_patch_276: blacksmith instant-craft instruction-variant target was not rendered")
+    if _variant_tracking_started:
+        missing_variants = set(D3_VARIANT_SITES) - _variant_sites_applied
+        unexpected_variants = _variant_sites_applied - set(D3_VARIANT_SITES)
+        if missing_variants or unexpected_variants:
+            raise SystemExit(
+                f"d3_gen_patch_276: instruction-variant coverage missing={sorted(missing_variants)}, "
+                f"unexpected={sorted(unexpected_variants)}; expected every registered site exactly once"
+            )
     expected_pause_sites = set(range(1, 6))
     missing_pause_sites = expected_pause_sites - set(_pause_menu_applied)
     duplicate_pause_sites = sorted(site for site, count in _pause_menu_applied.items() if count != 1)

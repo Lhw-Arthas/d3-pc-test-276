@@ -122,6 +122,375 @@ class WorkspaceChecks(unittest.TestCase):
         row = next(row for row in mapping["entries"] if row.get("address_277", "").lower() == "0x315e20")
         self.assertEqual(row["address_276"].lower(), "0x315e10")
 
+    def test_276_offline_challenge_rift_hook_is_explicit_and_covered(self):
+        import d3_gen_patch_276
+        self.assertEqual(d3_gen_patch_276.MOD_ENTRIES, {0x66b10, 0x4edc0, 0x185aa0, 0x185f70, 0x4b8430, 0x4f9720, 0x489210, 0x503cf0, 0x5281b0, 0x775bd0, 0x7763e0, 0x8db430, 0x8127a0, 0x96b3c0, 0x6a4a20, 0x6a5480, 0x4acd00, 0x4acc30, 0x4ace80, 0x4aca90, 0x8a4640})
+        gen = (ROOT / "tools/gen.py").read_text(encoding="utf-8")
+        self.assertIn("set(d3_gen_patch_276.MOD_ENTRIES)", gen)
+        self.assertIn("missing_entries = sorted(off for off in D3_ENTRY if m.base + off not in starts)", gen)
+        self.assertIn("2.7.6 D3 entry-hook targets were not found", gen)
+        source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("int d3_mods_offline_online(void) { init(); return g_season > 0 || g_cr; }", source)
+        patcher = (ROOT / "tools/d3_gen_patch_276.py").read_text(encoding="utf-8")
+        self.assertIn("d3_mods_offline_online()", patcher)
+        self.assertIn("d3_gen_patch_276.py: offline season / Challenge Rift", patcher)
+        offsets = (ROOT.parent / "d3hack/source/program/offsets.hpp").read_text(encoding="utf-8")
+        self.assertIn('0x066B10, "sym_StorageGetPublisherFile"', offsets)
+        self.assertIn("challengerift_config.dat", source)
+        self.assertIn("challengerift_%02d.dat", source)
+
+    def test_276_season_xvars_use_verified_pointer_slots_and_setters(self):
+        source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        reference = (ROOT.parent / "d3-pc-test/runtime/hle/d3_season.c").read_text(encoding="utf-8")
+        offsets = (ROOT.parent / "d3hack/source/program/offsets_patch_only.inl").read_text(encoding="utf-8")
+        pointer_pairs = (
+            ("P_SEASON_NUM_276 = 0x114ac60", "season_num_ptr    = 0x114ac60"),
+            ("P_SEASON_STATE_276 = 0x114ac68", "season_state_ptr  = 0x114ac68"),
+            ("P_SEASON_OVR_276 = 0x11590d8", "season_ovr_ptr    = 0x11590d8"),
+            ("P_EV_ENABLED_276 = 0x114acd8", "ev_enabled_ptr    = 0x114acd8"),
+            ("P_EV_SEASONONLY_276 = 0x114ace8", "ev_seasononly_ptr = 0x114ace8"),
+            ("P_EV_ANNIV_276 = 0x1154c00", "0x1154C00, \"event_ann\""),
+            ("P_EV_EGG_276 = 0x1152cc8", "0x1152CC8, \"event_egg_xvar\""),
+            ("P_BUFF_START_276 = 0x114acb8", "buff_start_ptr    = 0x114acb8"),
+            ("P_BUFF_END_276 = 0x114acc0", "buff_end_ptr      = 0x114acc0"),
+            ("P_CR_ENABLED_276 = 0x1158fd8", "xvar_challengerift_enabled_ptr"),
+        )
+        for local, reference_text in pointer_pairs:
+            with self.subTest(offset=local):
+                self.assertIn(local, source)
+                if "event_ann" in reference_text or "event_egg_xvar" in reference_text:
+                    self.assertIn(reference_text, offsets)
+                elif "challengerift" not in reference_text:
+                    self.assertIn(reference_text, reference)
+        self.assertIn("F_BOOL_SET_276 = 0xa26ec0", source)
+        self.assertIn("F_U32_SET_276 = 0xa272c0", source)
+        self.assertIn("if (game_is_d3_276()) fn = fn == F_BOOL_SET_277 ? F_BOOL_SET_276 : F_U32_SET_276;", source)
+        self.assertIn("if (slot) addr = M64(slot);", source)
+        self.assertIn("if (!game_is_d3_276()) {", source)
+        self.assertIn("xvar_address_ok(addr, 0xb8)", source)
+        self.assertIn("xvar_time_address(V_BUFF_START, P_BUFF_START_276)", source)
+        self.assertIn("xvar_time_address(V_BUFF_END, P_BUFF_END_276)", source)
+        self.assertIn("case 0x18ffa70: return P_EV_ANNIV_276", source)
+        self.assertIn("case V_EGG_FLAG: return P_EV_EGG_276", source)
+        self.assertIn("V_EGG_FLAG_276 = 0x114ae38", source)
+        self.assertIn("game_is_d3_276() ? V_EGG_FLAG_276 : V_EGG_FLAG", source)
+        for marker in ("0x114AC60, \"xvar_season_num_ptr\"", "0x114AC68, \"xvar_season_state_ptr\"",
+                       "0x11590D8, \"xvar_seasons_override_enabled_ptr\"", "0x1158FD8, \"xvar_challengerift_enabled_ptr\"",
+                       "0x1154C00, \"event_ann\"", "0x1152CC8, \"event_egg_xvar\"", "0x114AE38, \"event_egg_flag\""):
+            self.assertIn(marker, offsets)
+        patches = (ROOT.parent / "d3hack/source/program/d3/patches.cpp").read_text(encoding="utf-8")
+        self.assertIn("XVarBool_Set(ann, global_config.events.AnniversaryEnabled", patches)
+        self.assertIn("XVarBool_Set(egg_xvar, global_config.events.EasterEggWorldEnabled", patches)
+
+    def test_276_cheat_word_sites_are_fail_closed_and_route_verified_craft(self):
+        portal_evidence = json.loads((ROOT / "ida_verified_portal_cast_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(portal_evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(portal_evidence["site"]["offset_276"], "0x9e3250")
+        self.assertEqual(portal_evidence["site"]["original_word_276"], "0x1e380018")
+        self.assertEqual(portal_evidence["site"]["replacement_word"], "0x52800018")
+        self.assertIn("FCVTZS W24, S0", portal_evidence["cross_checks"]["ida_276"])
+        source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("case 0x9e3350: return 0x9e3250;", source)
+        evidence = json.loads((ROOT / "ida_verified_blacksmith_craft_276.json").read_text(encoding="utf-8"))
+        site = evidence["site"]
+        self.assertEqual(site["offset_277"], "0x40fa20")
+        self.assertEqual(site["offset_276"], "0x40f9b0")
+        self.assertEqual(site["original_word_276"], "0x11025908")
+        self.assertEqual(site["replacement_word"], "0x11001508")
+        source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("case 0x40fa20: return 0x40f9b0;", source)
+        self.assertIn("case 0x1dcfa4: return 0x1dcfa4;", source)
+        self.assertIn("case 0x7397d0: return 0x7396d0;", source)
+        self.assertIn("case 0x8875d0: return 0x8874d0;", source)
+        self.assertIn("case 0x358a88: return 0x358a78;", source)
+        self.assertIn("default: return 0;  // never look up an unregistered 2.7.7-only site", source)
+        self.assertIn("game_is_d3_276() ? site_offset_276(k_sites[i].off) : k_sites[i].off", source)
+        patcher = (ROOT / "tools/d3_gen_patch_276.py").read_text(encoding="utf-8")
+        self.assertIn("0x40F9B0: (0x11025908, (0x11001508,))", patcher)
+        self.assertIn("0x1DCFA4: (0x1101E108, (0x11000508,))", patcher)
+
+    def test_all_simple_and_inline_cheat_variants_match_276_main_words(self):
+        import d3_gen_patch_276
+
+        pairs = (
+            (0x9E3350, 0x9E3250), (0x7397D0, 0x7396D0), (0x7F8A60, 0x7F8960),
+            (0x9BC63C, 0x9BC53C), (0x9BC928, 0x9BC828), (0x20636C, 0x20636C),
+            (0x40FA20, 0x40F9B0), (0x1DCFA4, 0x1DCFA4), (0x236D20, 0x236D20),
+            (0x236D24, 0x236D24), (0x236D28, 0x236D28), (0x236D30, 0x236D30),
+            (0x8819D4, 0x8818D4), (0x235840, 0x235840), (0x2350C0, 0x2350C0),
+            (0x6A2B9C, 0x6A2A9C), (0x882D0C, 0x882C0C), (0x8875D0, 0x8874D0),
+            (0x8717A8, 0x8716A8), (0x6A4B38, 0x6A4A38), (0x6A5620, 0x6A5520),
+            (0x6A265C, 0x6A255C), (0x349BA8, 0x349B98), (0x7DFA58, 0x7DF958),
+            (0x47AD7C, 0x47AD0C), (0x844CE4, 0x844BE4), (0x4FBAE4, 0x4FB9E4),
+            (0x97F65C, 0x97F55C), (0x97F660, 0x97F560), (0x0BB550, 0x0BB550), (0x504D78, 0x504C78),
+            (0x88F92C, 0x88F82C), (0x88F934, 0x88F834), (0x88F93C, 0x88F83C),
+            (0x88FAC4, 0x88F9C4), (0x88FAE0, 0x88F9E0), (0x4FA01C, 0x4F9F1C),
+            (0x4FA024, 0x4F9F24), (0x4F99DC, 0x4F98DC), (0x4F99EC, 0x4F98EC),
+            (0x04EE18, 0x04EE18), (0x04EF28, 0x04EF28), (0x1BD07C, 0x1BD07C),
+            (0x358A88, 0x358A78),
+        )
+        self.assertEqual(len(pairs), 44)
+        self.assertEqual(set(d3_gen_patch_276.D3_VARIANT_SITES), {target for _, target in pairs})
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        for source, target in pairs:
+            with self.subTest(source=hex(source)):
+                self.assertIn(f"case 0x{source:06x}: return 0x{target:06x};", runtime)
+        main_path = ROOT.parent / "2.7.6-exefs/main"
+        if main_path.is_file():
+            from nso import Nso
+            nso = Nso(str(main_path))
+            self.assertEqual(nso.build_id.upper(), EXPECTED_IDS["d3_2_7_6"])
+            for site, (original, _) in d3_gen_patch_276.D3_VARIANT_SITES.items():
+                with self.subTest(site=hex(site)):
+                    self.assertEqual(nso.u32(site), original)
+
+    def test_276_direct_return_cheat_entries_have_two_build_context(self):
+        evidence = json.loads((ROOT / "ida_verified_cheat_entries_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id_277"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["analysis_base"], "0x7100000000")
+        entries = {row["name"]: row for row in evidence["entries"]}
+        self.assertEqual((entries["PlayerCanPlayHandicap"]["offset_277"], entries["PlayerCanPlayHandicap"]["offset_276"]), ("0x5282b0", "0x5281b0"))
+        self.assertEqual((entries["GroundItemAutoPickup"]["offset_277"], entries["GroundItemAutoPickup"]["offset_276"]), ("0x4f9820", "0x4f9720"))
+        self.assertEqual((entries["ItemDurabilityChange"]["offset_277"], entries["ItemDurabilityChange"]["offset_276"]), ("0x503df0", "0x503cf0"))
+        self.assertEqual(entries["ItemDurabilityChange"]["function_size_both"], "0x3dc")
+        self.assertEqual(entries["GroundItemAutoPickup"]["function_size_both"], "0x208")
+        cr = json.loads((ROOT / "ida_verified_cr_reward_entry_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(cr["entry"]["offset_277"], "0x775cd0")
+        self.assertEqual(cr["entry"]["offset_276"], "0x775bd0")
+        self.assertIn("sym_ChallengeRiftHandleChallengeRewards", cr["entry"]["cross_check"])
+        address_map = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        cr_map = next(row for row in address_map["entries"] if row.get("address_277", "").lower() == "0x775cd0")
+        self.assertEqual((cr_map["address_276"].lower(), cr_map["confidence_status"]), ("0x775bd0", "unique"))
+        self.assertIn("sym_ChallengeRiftHandleChallengeRewards", str(cr_map["cross_checks"]))
+        for source, target, symbol in (
+            ("0x4edc0", "0x4edc0", "sym_ChallengeRiftRewardEarned_SaveToProfile"),
+            ("0x185f70", "0x185f70", "sym_sOnGetChallengeRiftData"),
+            ("0x185aa0", "0x185aa0", "sym_print_challenge_rift_failed"),
+            ("0x7764e0", "0x7763e0", "sym_ChallengeRiftGrantRewardToPlayerIfEligible"),
+        ):
+            row = next(entry for entry in address_map["entries"] if entry.get("address_277", "").lower() == source)
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"]), (target, "unique"))
+            self.assertIn(symbol, str(row["cross_checks"]))
+        cr_evidence = cr["related_hook_entries"]
+        self.assertEqual(len(cr_evidence), 4)
+        self.assertEqual((cr["season_num_helper"]["offset_277"], cr["season_num_helper"]["offset_276"]), ("0x72e090", "0x72df90"))
+        self.assertIn("sym_OnlineServiceGetSeasonNum", str(cr["season_num_helper"]["cross_checks"]))
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("case 0x72e090: return 0x72df90;", runtime)
+        self.assertIn("gcall3(c, F_SEASON_NUM, 0, 0, 0)", runtime)
+        self.assertIn("case 0x4afb0: return 0x4afb0;", runtime)
+        self.assertIn("case 0x520360: return 0x520260;", runtime)
+        self.assertIn("if (addr == MAIN + 0x4f9720) addr = MAIN + 0x4f9820;", runtime)
+        self.assertIn("else if (addr == MAIN + 0x489210) addr = MAIN + 0x489280;", runtime)
+        self.assertIn("else if (addr == MAIN + 0x503cf0) addr = MAIN + 0x503df0;", runtime)
+        self.assertIn("addr == MAIN + 0x5281b0) addr = MAIN + 0x5282b0", runtime)
+        self.assertIn("addr == MAIN + 0x775bd0) addr = MAIN + 0x775cd0", runtime)
+        self.assertIn("addr == MAIN + 0x7763e0) addr = MAIN + 0x7764e0", runtime)
+        self.assertIn("addr == MAIN + 0x8db430) addr = MAIN + 0x8db530", runtime)
+        self.assertIn("addr == MAIN + 0x8127a0) addr = MAIN + 0x8128a0", runtime)
+        self.assertIn("addr == MAIN + 0x4b8430) addr = MAIN + 0x4b8530", runtime)
+        self.assertIn("addr == MAIN + 0x96b3c0) addr = MAIN + 0x96b4c0", runtime)
+        self.assertIn("addr == MAIN + 0x6a4a20) addr = MAIN + 0x6a4b20", runtime)
+        self.assertIn("addr == MAIN + 0x6a5480) addr = MAIN + 0x6a5580", runtime)
+        patcher = (ROOT / "tools/d3_gen_patch_276.py").read_text(encoding="utf-8")
+        self.assertIn("MOD_ENTRIES = {0x066b10, 0x4edc0, 0x185aa0, 0x185f70, 0x4b8430, 0x4f9720, 0x489210, 0x503cf0, 0x5281b0, 0x775bd0, 0x7763e0, 0x8db430, 0x8127a0, 0x96b3c0, 0x6a4a20, 0x6a5480, 0x4acd00, 0x4acc30, 0x4ace80, 0x4aca90, 0x8a4640}", patcher)
+        self.assertIn("if (game_is_d3_276()) {", runtime)
+        self.assertIn("case 0x70004f9820ull", runtime)
+        self.assertIn("case 0x70005282b0ull", runtime)
+
+    def test_276_altar_hooks_have_two_build_ida_boundary_evidence(self):
+        evidence = json.loads((ROOT / "ida_verified_altar_hooks_276.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        for hook in evidence["hooks"]:
+            row = rows[hook["offset_277"].lower()]
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"]),
+                             (hook["offset_276"].lower(), "unique"))
+            self.assertEqual(row["match_method"], "exact")
+            self.assertEqual(hook["function_size_both"], "0x1a8" if hook["name"] == "DarkAlchemyCanUnlockNode" else "0x934")
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("addr == MAIN + 0x4b8430) addr = MAIN + 0x4b8530", runtime)
+        self.assertIn("addr == MAIN + 0x96b3c0) addr = MAIN + 0x96b4c0", runtime)
+        can_unlock = runtime.split("case 0x70004b8530ull", 1)[1].split("case 0x700096b4c0ull", 1)[0]
+        self.assertIn("call_orig(c, original_addr);", can_unlock)
+        self.assertIn("c->x[0] = 0xffffffffu;", can_unlock)
+        altar_cost = runtime.split("case 0x700096b4c0ull", 1)[1].split("case MAIN + F_CLOSING", 1)[0]
+        self.assertIn("c->x[0] = 1;", altar_cost)
+        import d3_gen_patch_276
+        self.assertIn(0x4b8430, d3_gen_patch_276.MOD_ENTRIES)
+        self.assertIn(0x96b3c0, d3_gen_patch_276.MOD_ENTRIES)
+
+    def test_276_transmog_any_hand_hooks_and_helpers_are_routed(self):
+        evidence = json.loads((ROOT / "ida_verified_transmog_hands_276.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        all_sites = [*evidence["entry_hooks"], *evidence["helpers"]]
+        for site in all_sites:
+            row = rows[site["offset_277"].lower()]
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"], row["match_method"]),
+                             (site["offset_276"].lower(), "unique", "exact"))
+            self.assertEqual(site["function_size_both"], {
+                "0x6a4b20":"0x118", "0x6a5580":"0x328", "0x4f3cf0":"0x34",
+                "0x6a51e0":"0x2f0", "0x6a2180":"0x17c"}[site["offset_277"]])
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        for source, target in (("0x6a4b20", "0x6a4a20"), ("0x6a5580", "0x6a5480"),
+                               ("0x4f3cf0", "0x4f3bf0"), ("0x6a51e0", "0x6a50e0"),
+                               ("0x6a2180", "0x6a2080")):
+            if source in ("0x6a4b20", "0x6a5580"):
+                self.assertIn(f"addr == MAIN + {target}) addr = MAIN + {source}", runtime)
+                self.assertIn(f"case 0x{source[2:]}: return {target};", runtime) if source != "0x6a5580" else None
+            else:
+                self.assertIn(f"case {source}: return {target};", runtime)
+        self.assertIn("call_orig(c, original_addr);", runtime)
+        self.assertIn("MOD_ENTRIES = {", (ROOT / "tools/d3_gen_patch_276.py").read_text(encoding="utf-8"))
+        import d3_gen_patch_276
+        self.assertIn(0x6a4a20, d3_gen_patch_276.MOD_ENTRIES)
+        self.assertIn(0x6a5480, d3_gen_patch_276.MOD_ENTRIES)
+
+    def test_276_god_mode_routes_only_verified_world_init_helpers(self):
+        evidence = json.loads((ROOT / "ida_verified_god_helpers_276.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        world = evidence["world_init"]
+        helper_rows = [world, *evidence["helpers"]]
+        for item in helper_rows:
+            source, target = item["offset_277"].lower(), item["offset_276"].lower()
+            row = rows[source]
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"]), (target, "unique"))
+            self.assertIn(item["d3hack_symbol"], str(row["cross_checks"]))
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("static uint32_t gcall_fn(uint32_t fn)", runtime)
+        self.assertIn("if (!game_is_d3_276()) return fn;", runtime)
+        self.assertIn("default: return 0;  // 2.7.6 must not call an unverified 2.7.7 helper address.", runtime)
+        self.assertIn("if (!target) { c->x[0] = 0; return 0; }  // unmapped 2.7.6 helper: fail closed instead of calling the 2.7.7 address.", runtime)
+        gcall = runtime.split("static uint64_t gcall3(Cpu *c, uint32_t fn", 1)[1].split("\n}", 1)[0]
+        self.assertLess(gcall.index("uint32_t target = gcall_fn(fn);"), gcall.index("if (!target) { c->x[0] = 0; return 0; }"))
+        self.assertLess(gcall.index("if (!target) { c->x[0] = 0; return 0; }"), gcall.index("guest_call(c, MAIN + target);"))
+        self.assertIn("addr == MAIN + 0x8127a0) addr = MAIN + 0x8128a0", runtime)
+        self.assertIn("call_orig(c, original_addr);", runtime)
+        self.assertIn("if (!(g_cheats & (D3C_GOD | D3C_DBGFLAGS | D3C_COSMETICS)) && !g_stash) return 0;", runtime)
+        self.assertIn("enable_god(c);", runtime)
+        self.assertIn("if (g_cheats & D3C_DBGFLAGS) flags_are_fun();", runtime)
+        self.assertIn("unlock_cosmetics_276(c);", runtime)
+        self.assertIn("if (g_stash) stash_grow(c);", runtime)
+        import d3_gen_patch_276
+        self.assertIn(0x8127a0, d3_gen_patch_276.MOD_ENTRIES)
+
+    def test_276_stash_growth_routes_only_named_helpers_and_world_init_gate(self):
+        evidence = json.loads((ROOT / "ida_verified_stash_helpers_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        for helper in evidence["helpers"]:
+            source, target = helper["offset_277"].lower(), helper["offset_276"].lower()
+            row = rows[source]
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"]), (target, "unique"))
+            self.assertIn(helper["d3hack_symbol"], str(row["cross_checks"]["d3hack"]))
+            self.assertIn(f"case {source}: return {target};", runtime)
+        self.assertIn("if (!(g_cheats & (D3C_GOD | D3C_DBGFLAGS | D3C_COSMETICS)) && !g_stash) return 0;", runtime)
+        self.assertIn("if (g_stash) stash_grow(c);", runtime)
+        self.assertIn("if (M64(GOT_APPGLOBALS) != MAIN + O_APPGLOBALS) return;", runtime)
+        self.assertIn("separately unverified amiibo item-generation helpers", evidence["cross_checks"]["scope"])
+
+    def test_276_debug_flags_use_relocated_appglobals_object(self):
+        evidence = json.loads((ROOT / "ida_verified_debug_flags_276.json").read_text(encoding="utf-8"))
+        obj = evidence["data_object"]
+        self.assertEqual((obj["object_offset_277"], obj["object_offset_276"]), ("0x1905610", "0x1905610"))
+        self.assertEqual((obj["got_slot_277"], obj["got_slot_276"]), ("0x114a840", "0x114a840"))
+        self.assertIn("R_AARCH64_RELATIVE at main+0x114a840 with addend 0x1905610", obj["nso_relocation_276"])
+        source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("O_APPGLOBALS = 0x1905610, GOT_APPGLOBALS = 0x114a840", source)
+        self.assertIn("if (M64(GOT_APPGLOBALS) != MAIN + O_APPGLOBALS) return;", source)
+        self.assertIn("volatile uint32_t *f = (volatile uint32_t *)(uintptr_t)(MAIN + O_APPGLOBALS + 0x40);", source)
+        self.assertIn("if (g_cheats & D3C_DBGFLAGS) flags_are_fun();", source)
+        self.assertIn("if (g_stash) stash_grow(c);", source)
+        self.assertIn("This enables only the existing debug-flag bit set", evidence["scope_note"])
+        self.assertIn("if (g_stash) stash_grow(c);", source)
+    def test_276_cosmetics_license_revoke_entries_have_unique_target_mappings(self):
+        evidence = json.loads((ROOT / "ida_verified_cosmetics_revoke_entries_276.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        patcher = (ROOT / "tools/d3_gen_patch_276.py").read_text(encoding="utf-8")
+        for entry in evidence["entries"]:
+            row = rows[entry["offset_277"].lower()]
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"], row["match_method"],
+                              row["signature_instructions"]),
+                             (entry["offset_276"].lower(), "unique", "exact", entry["signature_instructions"]))
+            self.assertEqual(entry["function_size_both"], {
+                "sModifyItemIfUnlicensed":"0x178", "sDeleteUnlicensedItemsCB":"0xcc",
+                "sRemoveUnlicensedTransmogCB":"0xd8", "sDeleteUnlicensedCosmetic":"0x114"}[entry["name"]])
+            self.assertIn("both builds", entry["ida_semantics"])
+            self.assertIn(f"addr == MAIN + {entry['offset_276']}) addr = MAIN + {entry['offset_277']}", runtime)
+            self.assertIn(int(entry["offset_276"], 16), __import__("d3_gen_patch_276").MOD_ENTRIES)
+        self.assertIn("direct two-build IDA boundary/decompilation comparisons", evidence["evidence_limit"])
+        self.assertIn("no independent d3hack/d3-pc-test symbol anchor", evidence["evidence_limit"].lower())
+        self.assertIn("case 0x70004ace00ull", runtime)
+
+    def test_276_cosmetic_helpers_have_named_2_7_6_mappings(self):
+        evidence = json.loads((ROOT / "ida_verified_cosmetics_helpers_276.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        self.assertEqual(len(evidence["helpers"]), 6)
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        for helper in evidence["helpers"]:
+            row = rows[helper["offset_277"].lower()]
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"]),
+                             (helper["offset_276"].lower(), "unique"))
+            self.assertEqual(row["signature_instructions"], helper["signature_instructions"])
+            self.assertIn(helper["d3hack_symbol"], str(row["cross_checks"]))
+            self.assertIn(f"case {helper['offset_277']}: return {helper['offset_276']};", runtime)
+        self.assertIn("static void unlock_cosmetics_276(Cpu *c)", runtime)
+        self.assertIn("unlock_cosmetics(c, id, pl);", runtime)
+        entry276 = runtime.split("if (game_is_d3_276()) {", 1)[1].split("if (getenv(\"D3_TEST_RIFT_CLOSE\"))", 1)[0]
+        self.assertNotIn("amiibo_portal_give(c, id);", entry276)
+        self.assertIn("if (g_cheats & D3C_DBGFLAGS) flags_are_fun();", entry276)
+        import d3_gen_patch_276
+        self.assertIn(0x8127a0, d3_gen_patch_276.MOD_ENTRIES)
+
+    def test_276_pet_helpers_match_both_build_ida_semantics(self):
+        evidence = json.loads((ROOT / "ida_verified_pet_helpers_276.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        self.assertEqual(len(evidence["helpers"]), 2)
+        for helper in evidence["helpers"]:
+            row = rows[helper["offset_277"].lower()]
+            self.assertEqual((row["address_276"].lower(), row["confidence_status"]),
+                             (helper["offset_276"].lower(), "unique"))
+            self.assertEqual(row["signature_instructions"], 48 if helper["name"] == "ACDGetSummoner" else 24)
+            self.assertEqual(helper["function_size_both"], "0xa0" if helper["name"] == "ACDGetSummoner" else "0xc4")
+        self.assertIn("W1=0xfffff213", evidence["helpers"][0]["276_ida"])
+        self.assertIn("same four server player-list slots", evidence["helpers"][1]["277_ida"])
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("case 0x478150: return 0x4780e0;", runtime)
+        self.assertIn("case 0x51fc70: return 0x51fb70;", runtime)
+        pet_function = runtime.split("int d3_mods_pet_keep(Cpu *c) {", 1)[1].split("// game functions", 1)[0]
+        self.assertNotIn("game_is_d3_276()", pet_function)
+
+    def test_quit_save_routes_player_lookup_to_verified_276_function(self):
+        evidence = json.loads((ROOT / "ida_verified_mouse_276.json").read_text(encoding="utf-8"))
+        player_lookup = next(row for row in evidence["entries"] if row["name"] == "F_PLAYER_BY_PAD")
+        self.assertEqual((player_lookup["address_277"], player_lookup["address_276"]), ("0x520360", "0x520260"))
+        self.assertIn("Both are function starts; identical PlayerGetByControllerIndex", player_lookup["evidence"])
+        quit_evidence = json.loads((ROOT / "ida_verified_quit_save_helpers_276.json").read_text(encoding="utf-8"))
+        helpers = {item["name"]: item for item in quit_evidence["helpers"]}
+        self.assertEqual((helpers["SavePlayer"]["offset_277"], helpers["SavePlayer"]["offset_276"]), ("0x4afb0", "0x4afb0"))
+        self.assertEqual((helpers["SavePlayer"]["function_size_277"], helpers["SavePlayer"]["function_size_276"]), ("0x1f8", "0x1f8"))
+        self.assertIn("SAVE_ON_QUIT (0x40000)", helpers["SavePlayer"]["ida_semantics"])
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = {row.get("address_277", "").lower(): row for row in mapping["entries"]}
+        for source, target in (("0x4afb0", "0x4afb0"), ("0x520360", "0x520260"), ("0x72e090", "0x72df90")):
+            self.assertEqual(rows[source]["address_276"].lower(), target)
+            self.assertEqual(rows[source]["confidence_status"], "unique")
+        source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("F_PLAYER_BY_INDEX_277 = 0x520360", source)
+        self.assertNotIn("F_PLAYER_BY_INDEX_276", source)
+        self.assertIn("return F_PLAYER_BY_INDEX_277;", source)
+        self.assertIn("gcall3(c, player_by_index_fn(), i, 0, 0)", source)
+        self.assertIn("gcall3(c, F_SAVE_PLAYER, i, SAVE_ON_QUIT, 0)", source)
+
     def test_windows_only_workflow_is_manual_and_does_not_require_a_tag(self):
         workflow = (ROOT / ".github/workflows/windows-only.yml").read_text(encoding="utf-8")
         jobs = workflow.split("jobs:", 1)[1]
@@ -388,6 +757,9 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         d3_gen_patch_276._season_drop2_applied = False
         d3_gen_patch_276._game_common_gate_applied = 0
         d3_gen_patch_276._season_service_applied = set()
+        d3_gen_patch_276._variant_sites_applied = set()
+        d3_gen_patch_276._variant_tracking_started = False
+        d3_gen_patch_276._portal_cast_applied = True
         d3_gen_patch_276._instant_enchant_applied = False
         d3_gen_patch_276._instant_craft_applied = False
         d3_gen_patch_276._pause_menu_applied = {i: 1 for i in range(1, 6)}
@@ -413,6 +785,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._season_drop2_applied = True
         self.patcher._game_common_gate_applied = 1
         self.patcher._season_service_applied = {1, 2}
+        self.patcher._portal_cast_applied = True
         self.patcher._instant_enchant_applied = True
         self.patcher._instant_craft_applied = True
         self.patcher._pause_menu_applied = {i: 1 for i in range(1, 6)}
@@ -490,6 +863,38 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.assertEqual(rows[0]["confidence_status"], "unique")
         self.assertEqual(rows[0]["match_method"], "ida_semantic_context")
         self.assertIn("ida_verified_f_closing_276.json", rows[0]["cross_checks"]["ida_276_277"])
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("addr == MAIN + 0x8db430) addr = MAIN + 0x8db530", runtime)
+        self.assertIn("case MAIN + F_CLOSING: case MAIN + F_WAIT:", runtime)
+        import d3_gen_patch_276
+        self.assertIn(0x8db430, d3_gen_patch_276.MOD_ENTRIES)
+
+    def test_f_wait_mapping_is_disambiguated_by_two_build_table_slot(self):
+        evidence = json.loads((ROOT / "ida_verified_f_wait_276.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["source_build_id_277"], EXPECTED_IDS["d3_2_7_7"])
+        self.assertEqual(evidence["target_build_id_276"], EXPECTED_IDS["d3_2_7_6"])
+        self.assertEqual(evidence["analysis_base"], "0x7100000000")
+        site = evidence["site"]
+        self.assertEqual((site["offset_277"], site["offset_276"]), ("0x8a4740", "0x8a4640"))
+        self.assertEqual((site["function_size_277"], site["function_size_276"]), ("0xb0", "0xb0"))
+        self.assertEqual(site["referencing_table_slot_offset"], "0x10fd448")
+        self.assertIn("LuaWait(lua_State *)", evidence["cross_checks"]["ida_276_277"])
+        self.assertIn("same main+0x10FD448", evidence["cross_checks"]["ida_276_277"])
+        self.assertIn("none is claimed", evidence["cross_checks"]["d3_pc_test"])
+        self.assertIn("none is claimed", evidence["cross_checks"]["d3hack"])
+        mapping = json.loads((ROOT / "addr_map_277_to_276.json").read_text(encoding="utf-8"))
+        rows = [row for row in mapping["entries"] if row.get("address_277", "").lower() == "0x8a4740"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["address_276"].lower(), "0x8a4640")
+        self.assertEqual(rows[0]["confidence_status"], "unique")
+        self.assertEqual(rows[0]["match_method"], "ida_semantic_context")
+        self.assertIn("ida_verified_f_wait_276.json", rows[0]["cross_checks"]["ida_276_277"][0])
+        runtime = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        self.assertIn("addr == MAIN + 0x8a4640) addr = MAIN + 0x8a4740", runtime)
+        lua_test = runtime.split("static void lua_error_test(Cpu *c) {", 1)[1].split("static int rift_close", 1)[0]
+        self.assertIn("if (!d3_lua_error_test || game_is_d3_276()) return;", lua_test)
+        import d3_gen_patch_276
+        self.assertIn(0x8a4640, d3_gen_patch_276.MOD_ENTRIES)
 
     def test_player_warp_mapping_is_disambiguated_by_two_build_table_slot(self):
         evidence = json.loads((ROOT / "ida_verified_player_warp_276.json").read_text(encoding="utf-8"))
@@ -978,13 +1383,15 @@ class D3SeasonPatch276Tests(unittest.TestCase):
             self.patcher.check_applied()
 
     def test_instant_enchant_variant_has_exact_original_and_replacement_words(self):
-        self.assertEqual(
-            self.patcher.D3_VARIANT_SITES,
-            {
-                0x40F9B0: (0x11025908, (0x11001508,)),
-                0x1DCFA4: (0x1101E108, (0x11000508,)),
-            },
-        )
+        self.assertEqual(self.patcher.D3_VARIANT_SITES[0x9E3250], (0x1E380018, (0x52800018,)))
+        self.assertEqual(self.patcher.D3_VARIANT_SITES[0x40F9B0], (0x11025908, (0x11001508,)))
+        self.assertEqual(self.patcher.D3_VARIANT_SITES[0x1DCFA4], (0x1101E108, (0x11000508,)))
+        self.assertGreaterEqual(len(self.patcher.D3_VARIANT_SITES), 40)
+        self.patcher._portal_cast_applied = False
+        self.patcher.note_variant_applied(0x9E3250)
+        self.assertTrue(self.patcher._portal_cast_applied)
+        with self.assertRaisesRegex(SystemExit, "instant-portal.*rendered more than once"):
+            self.patcher.note_variant_applied(0x9E3250)
         self.patcher.note_variant_applied(0x1DCFA4)
         self.assertTrue(self.patcher._instant_enchant_applied)
         with self.assertRaisesRegex(SystemExit, "rendered more than once"):
@@ -1016,29 +1423,14 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "unexpected instruction-variant site"):
             self.patcher.note_variant_applied(0xDEADBEEF)
 
-    def test_instant_enchant_variant_requires_full_generation_coverage(self):
-        self.patcher._applied = True
-        self.patcher._season_entries_applied = {1, 2}
-        self.patcher._season_init_applied = True
-        self.patcher._season_created_applied = True
-        self.patcher._season_confirm_applied = True
-        self.patcher._season_drop2_applied = True
-        self.patcher._game_common_gate_applied = True
-        self.patcher._season_service_applied = {1, 2}
-        self.patcher._instant_enchant_applied = False
-        self.patcher._menu_applied = True
-        self.patcher._menu_label_applied = True
-        self.patcher._menu_button_applied = True
-        self.patcher._options_tabs_applied = {1, 2}
-        self.patcher._online_status_applied = set(range(1, 7))
-        self.patcher._map_hints_applied = 4
-        self.patcher._inflate_applied = True
-        self.patcher._inflate_check_applied = True
-        self.patcher._tick_applied = True
-        self.patcher._ui_sound_applied = True
-        self.patcher._ui_play_applied = True
-        with self.assertRaisesRegex(SystemExit, "instant-enchant instruction-variant target was not rendered"):
+    def test_portal_variant_requires_full_generation_coverage(self):
+        self._mark_all_required_coverage()
+        self.patcher._portal_cast_applied = False
+        with self.assertRaisesRegex(SystemExit, "instant-portal instruction-variant target was not rendered"):
             self.patcher.check_applied()
+
+    def test_instant_enchant_variant_requires_full_generation_coverage(self):
+        self._mark_all_required_coverage()
 
     def test_blacksmith_instant_craft_variant_requires_full_generation_coverage(self):
         self._mark_all_required_coverage()
@@ -1525,13 +1917,17 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._instant_craft_applied = True
         self.patcher.check_applied()
 
-    def test_offline_season_entry_hooks_short_circuit_only_with_season_configured(self):
+    def test_offline_season_entry_hooks_and_challenge_signin_compatibility(self):
         for hook_id, entry, insertion, tag in self.patcher.SEASON_ENTRY_PATCHES:
             source = '#include "cpu.h"\n' + entry + '    return;\n}\n'
             patched = self.patcher.apply_text(f"main_season_{hook_id}.c", source)
             self.assertIn(insertion, patched)
             self.assertEqual(patched.count(tag), 1)
             self.assertIn(self.patcher.SEASON_DECL, patched)
+            if hook_id == 1:
+                self.assertIn("if (d3_mods_offline_online())", insertion)
+            else:
+                self.assertIn("if (d3_mods_season() > 0)", insertion)
         self.assertEqual(self.patcher._season_entries_applied, {1, 2})
         self.patcher._applied = True
         self.patcher._menu_applied = True

@@ -7,14 +7,13 @@
 // 2607a74f), the offline-season and community-event XVars and how they are set, and the code sites. Licence text:
 // d3_mods.LICENSE next to this file. Because of this file the program as a whole is distributed under GPL-2.0.
 //
-// How it works here (a static recompilation, not the game's own ARM code): the code sites are compiled into the
-// generated game code in both forms, the game's instruction and d3hack's (tools/gen.py with d3_gen_patch.py
-// MOD_VARIANTS), and d3_mods_word picks one at run time; d3hack's hooks are function entries that ask d3_mods_fn first
-// (MOD_ENTRIES), which may answer the function or run the game's own through call_orig; the XVars (the game's named
-// settings: Season.Num / State / OverrideEnabled, CommunityEvent*) are set through the game's own setters (XVarUint32::Set
-// main+0xa273c0, XVarBool::Set main+0xa26fc0, dirty flags 3) on the game's main thread at its controller poll
-// (input.c fill_state -> d3_mods_pump), checked first (vtable, registered name), and set again every ~5 s: offline the
-// game never loads the seasons / config files, so nothing else writes them.
+// How it works here (a static recompilation, not the game's own ARM code): the code sites are compiled in both forms
+// for 2.7.7 (tools/gen.py with d3_gen_patch.py MOD_VARIANTS), and d3_mods_word picks one at run time. The 2.7.6
+// generator and runtime have separate exact-word/entry whitelists; only mapped entries and helpers are routed, and
+// unmapped 2.7.6 helper calls fail closed. Remaining hooks, globals and data paths still require evidence before routing.
+// XVars (the game's named settings: Season.Num / State / OverrideEnabled, CommunityEvent*) are updated through the game
+// setters on the main thread (input.c fill_state -> d3_mods_pump), rechecked every ~5 s because offline the game never
+// loads season/config files.
 //
 // Settings (larecomp.ini): d3_season = 0 (off) or 14..40, d3_buffs = bit mask of k_buffs (bit 31: the season's own theme),
 // d3_cheats = bit mask of D3C_*, d3_loot = D3L_*, d3_move / d3_atk = speed in percent. Everything is off by default.
@@ -36,6 +35,7 @@
 #include <time.h>
 
 extern bool game_is_d3(void);
+extern bool game_is_d3_276(void);
 extern void guest_call(Cpu *c, uint64_t addr);
 
 #define MAIN 0x7000000000ull
@@ -44,10 +44,14 @@ extern void guest_call(Cpu *c, uint64_t addr);
 #define M64(off) (*(volatile uint64_t *)(uintptr_t)(MAIN + (off)))
 
 // ---- XVars (main bss; vtable = *(GOT) + 0x10; name at +8; value at +0xb0)
-enum { GOT_VT_BOOL = 0x115a388, GOT_VT_U32 = 0x115a398, F_BOOL_SET = 0xa26fc0, F_U32_SET = 0xa273c0,
-       V_SEASON_NUM = 0x1a1bd78, V_SEASON_STATE = 0x1a1be30, V_SEASON_OVR = 0x1a1c1c8,
+enum { GOT_VT_BOOL = 0x115a388, GOT_VT_U32 = 0x115a398, F_BOOL_SET_277 = 0xa26fc0, F_U32_SET_277 = 0xa273c0,
+       F_BOOL_SET_276 = 0xa26ec0, F_U32_SET_276 = 0xa272c0,
+       P_SEASON_NUM_276 = 0x114ac60, P_SEASON_STATE_276 = 0x114ac68, P_SEASON_OVR_276 = 0x11590d8,
+       P_EV_ENABLED_276 = 0x114acd8, P_EV_SEASONONLY_276 = 0x114ace8, P_EV_ANNIV_276 = 0x1154c00,
+       P_EV_EGG_276 = 0x1152cc8, P_BUFF_START_276 = 0x114acb8, P_BUFF_END_276 = 0x114acc0,
+       P_CR_ENABLED_276 = 0x1158fd8, V_SEASON_NUM = 0x1a1bd78, V_SEASON_STATE = 0x1a1be30, V_SEASON_OVR = 0x1a1c1c8,
        V_EV_ENABLED = 0x18ffbe0, V_EV_SEASONONLY = 0x18ffc98, V_BUFF_START = 0x1771758, V_BUFF_END = 0x1771760,
-       V_EGG_FLAG = 0x1771820 };
+       V_EGG_FLAG = 0x1771820, V_EGG_FLAG_276 = 0x114ae38 };
 typedef struct { const char *key, *label; uint32_t var; const char *name; int community; } Buff;
 static const Buff k_buffs[D3_BUFF_COUNT] = {
     {"goblins", "Double Treasure Goblins", 0x1900138, "CommunityEventDoubleTreasureGoblins", 1},
@@ -149,7 +153,9 @@ static const struct { uint32_t off, word, cheat; } k_sites[] = {
     {0x236d20, 0x52800008, D3C_CRAFT}, {0x236d24, 0x52800009, D3C_CRAFT}, {0x236d28, 0x5280000a, D3C_CRAFT},
     {0x236d30, 0x52800008, D3C_CRAFT},
     {0x8819d4, 0xf9005bfa, D3C_CUBE}, {0x235840, 0xb900451f, D3C_CUBE},
-    {0x2350c0, 0xd503201f, D3C_CUBE}, {0x6a2b9c, 0xf100075f, D3C_CUBE}, {0x882d0c, 1, D3C_CUBE}, {0x8717a8, 1, D3C_PETS},
+    {0x2350c0, 0xd503201f, D3C_CUBE}, {0x6a2b9c, 0xf100075f, D3C_CUBE}, {0x882d0c, 1, D3C_CUBE},
+    {0x8875d0, 0xd65f03c0, D3C_CUBE},  // d3hack: free cube material-consumption helper returns immediately
+    {0x8717a8, 1, D3C_PETS},
     {0x6a4b38, 0x14000006, D3C_TMOG_ETHEREAL}, {0x6a5620, 0xd503201f, D3C_TMOG_ETHEREAL},
     {0x6a265c, 0x1e2e1008, D3C_GEM100}, {0x349ba8, 1, D3C_GEMFAST}, {0x7dfa58, 1, D3C_GEM150},
     {0x47ad7c, 0xd503201f, D3C_RESOURCE}, {0x844ce4, 0x52807ce3, D3C_ORBS}, {0x4fbae4, 0x14000017, D3C_LEGENDARY},
@@ -233,6 +239,32 @@ static float g_move = 1, g_atk = 1;
 static struct { uint64_t addr; uint32_t word; bool gamble; } g_words[NSITES + NXSITES + 16];  // (+ the fixed sites below: 8 today)
 static int g_nwords;
 static void cr_load(void);
+static uint32_t site_offset_276(uint32_t off) {
+    // Main-relative targets come from d3hack named sites or the structured 2.7.7->2.7.6 map; local 2.7.6 words are regression-checked.
+    switch (off) {
+    case 0x9e3350: return 0x9e3250;  // instant portal
+    case 0x7397d0: return 0x7396d0; case 0x7f8a60: return 0x7f8960;
+    case 0x9bc63c: return 0x9bc53c; case 0x9bc928: return 0x9bc828;  // cooldowns
+    case 0x20636c: return 0x20636c; case 0x40fa20: return 0x40f9b0; case 0x1dcfa4: return 0x1dcfa4;
+    case 0x236d20: return 0x236d20; case 0x236d24: return 0x236d24; case 0x236d28: return 0x236d28;
+    case 0x236d30: return 0x236d30;  // identify, blacksmith, enchant and cube craft timers
+    case 0x8819d4: return 0x8818d4; case 0x235840: return 0x235840; case 0x2350c0: return 0x2350c0;
+    case 0x6a2b9c: return 0x6a2a9c; case 0x882d0c: return 0x882c0c; case 0x8875d0: return 0x8874d0;
+    case 0x8717a8: return 0x8716a8;  // free cube and temporary pets
+    case 0x6a4b38: return 0x6a4a38; case 0x6a5620: return 0x6a5520;
+    case 0x6a265c: return 0x6a255c; case 0x349ba8: return 0x349b98; case 0x7dfa58: return 0x7df958;
+    case 0x47ad7c: return 0x47ad0c; case 0x844ce4: return 0x844be4; case 0x4fbae4: return 0x4fb9e4;
+    case 0x97f65c: return 0x97f55c; case 0x97f660: return 0x97f560; case 0x0bb550: return 0x0bb550;
+    case 0x504d78: return 0x504c78;
+    case 0x88f92c: return 0x88f82c; case 0x88f934: return 0x88f834; case 0x88f93c: return 0x88f83c;
+    case 0x88fac4: return 0x88f9c4; case 0x88fae0: return 0x88f9e0;
+    case 0x4fa01c: return 0x4f9f1c; case 0x4fa024: return 0x4f9f24;
+    case 0x4f99dc: return 0x4f98dc; case 0x4f99ec: return 0x4f98ec;
+    case 0x04ee18: return 0x04ee18; case 0x04ef28: return 0x04ef28;
+    case 0x1bd07c: return 0x1bd07c; case 0x358a88: return 0x358a78;
+    default: return 0;  // never look up an unregistered 2.7.7-only site in 2.7.6 code
+    }
+}
 static void init(void) {
     if (atomic_load_explicit(&g_init, memory_order_acquire)) return;
     static atomic_flag busy = ATOMIC_FLAG_INIT;
@@ -258,7 +290,9 @@ static void init(void) {
         if (!g_season) g_cheats &= ~D3C_KEEPSEASON;
         for (int i = 0; i < NSITES; i++)
             if (g_cheats & k_sites[i].cheat) {
-                g_words[g_nwords].addr = MAIN + k_sites[i].off, g_words[g_nwords].word = k_sites[i].word;
+                uint32_t off = game_is_d3_276() ? site_offset_276(k_sites[i].off) : k_sites[i].off;
+                if (!off) continue;
+                g_words[g_nwords].addr = MAIN + off, g_words[g_nwords].word = k_sites[i].word;
                 g_words[g_nwords++].gamble = k_sites[i].cheat == D3C_LEGCHANCE;
             }
         for (int i = 0; i < NXSITES; i++)
@@ -267,6 +301,8 @@ static void init(void) {
                 g_words[g_nwords++].gamble = false;
             }
         if (g_settings.d3_extras) LOG("[d3mods] more switches: %#x\n", g_settings.d3_extras);
+        if (game_is_d3_276() && g_cheats)
+            LOG("[d3mods] 2.7.6 cheat hooks are incomplete; only individually verified runtime word sites are enabled\n");
         if (g_settings.d3_wide) {  // Video > Aspect ratio Fill window (hle/widescreen.c): GFXNX64NVN::Init's size and aspect
             static const uint32_t wide_sites[] = {0xe7858, 0xe786c};
             for (int i = 0; i < 2; i++) {
@@ -315,6 +351,7 @@ static void init(void) {
     atomic_store_explicit(&g_init, 1, memory_order_release);
 }
 int d3_mods_season(void) { init(); return g_season; }
+int d3_mods_offline_online(void) { init(); return g_season > 0 || g_cr; }
 static bool cheat(uint32_t bit) { init(); return (g_cheats & bit) != 0; }
 
 // (GitHub #31) Guaranteed Legendaries: d3hack's five sites (0x88f92c..0x88fae0) are in the treasure-class roll every drop
@@ -351,9 +388,42 @@ static __thread uint64_t t_pass;
 static void call_orig(Cpu *c, uint64_t fn) { t_pass = fn; guest_call(c, fn); }
 static float s_get(const Cpu *c, int r) { uint32_t u = (uint32_t)c->v[r]; float f; memcpy(&f, &u, 4); return f; }
 static void s_set(Cpu *c, int r, float f) { uint32_t u; memcpy(&u, &f, 4); c->v[r] = u; }
+static uint32_t gcall_fn(uint32_t fn) {
+    if (!game_is_d3_276()) return fn;
+    switch (fn) {
+    case 0x4c7e80: return 0x4c7d80;  // ServerIsLocal
+    case 0x4c7df0: return 0x4c7cf0;  // GameIsStartUp
+    case 0x51f8c0: return 0x51f7c0;  // PlayerGetFirstAll
+    case 0x51f970: return 0x51f870;  // PlayerGetNextAll
+    case 0x669cb0: return 0x669bb0;  // ACDTryToGet
+    case 0x86e070: return 0x86df70;  // ActorGet
+    case 0x86f940: return 0x86f840;  // ActorFlagSet
+    case 0x46fc00: return 0x46fb90;  // ACD_AttributesSetInt
+    case 0x478150: return 0x4780e0;  // ACDGetSummoner (reads SUMMONED_BY_ACDID)
+    case 0x51fc70: return 0x51fb70;  // ACDIsPlayer
+    case 0x6cb880: return 0x6cb780;  // GBEnumerate
+    case 0x6cbda0: return 0x6cbca0;  // GBGetHandlePool
+    case 0x4b1790: return 0x4b1690;  // GetCosmeticItemType
+    case 0x7c2d50: return 0x7c2c50;  // SCosmeticItems_LearnCosmeticItem
+    case 0x7c3050: return 0x7c2f50;  // SCosmeticItems_LearnPet
+    case 0x87ff40: return 0x87fe40;  // SItemCrafting_TryUnlockTransmog
+    case 0x6a4b20: return 0x6a4a20;  // Crafting_GetTransmogSlot
+    case 0x4f3cf0: return 0x4f3bf0;  // ItemIsUnidentified
+    case 0x6a51e0: return 0x6a50e0;  // IsTransmogLearned
+    case 0x6a2180: return 0x6a2080;  // ItemCrafting_CanUnlockTransmog
+    case 0x6a5580: return 0x6a5480;  // Transmog item compatibility
+    case 0x46fb20: return 0x46fab0;  // ACD_AttributesGetInt (stash growth)
+    case 0x4afb0: return 0x4afb0;  // SavePlayer (quit save; paired IDA function semantics)
+    case 0x520360: return 0x520260;  // PlayerGetByControllerIndex (quit save)
+    case 0x72e090: return 0x72df90;  // OnlineServiceGetSeasonNum (Challenge Rift reward tags)
+    default: return 0;  // 2.7.6 must not call an unverified 2.7.7 helper address.
+    }
+}
 static uint64_t gcall3(Cpu *c, uint32_t fn, uint64_t a0, uint64_t a1, uint64_t a2) {
     c->x[0] = a0, c->x[1] = a1, c->x[2] = a2;
-    guest_call(c, MAIN + fn);
+    uint32_t target = gcall_fn(fn);
+    if (!target) { c->x[0] = 0; return 0; }  // unmapped 2.7.6 helper: fail closed instead of calling the 2.7.7 address.
+    guest_call(c, MAIN + target);
     return c->x[0];
 }
 
@@ -535,6 +605,20 @@ static void unlock_cosmetics(Cpu *c, uint32_t acd_id, uint64_t player) {
     }
     LOG("[d3mods] cosmetics: %d items looked at, newly learned: %d wings, %d pennants, %d pets, %d portrait frames, "
         "%d transmog looks\n", n, learned[1], learned[2], learned[3], learned[4], tmogs);
+}
+static void unlock_cosmetics_276(Cpu *c) {
+    static uint32_t done[16];
+    static int ndone;
+    uint64_t pl = gcall3(c, F_PLFIRST, 0, 0, 0);
+    for (int k = 0; pl && k < 16; k++, pl = gcall3(c, F_PLNEXT, pl, 0, 0)) {
+        uint32_t id = LD32(pl + 4);
+        if (id == 0xffffffffu || !gcall3(c, F_ACDGET, id, 0, 0)) continue;
+        int seen = 0;
+        for (int i = 0; i < ndone; i++) seen |= done[i] == id;
+        if (seen || ndone >= 16) continue;
+        done[ndone++] = id;
+        unlock_cosmetics(c, id, pl);
+    }
 }
 // (GitHub #58) Damage Multiplier: PowerAPI_DoPayload (main+0x97e050) has the hit's damage of each of the 7 damage types
 // at sp+0xdc, after its Easy Kill step, and &tACDTarget in x21; the C variant at main+0x97f670 (just before the game's
@@ -782,7 +866,27 @@ static bool retro_look(void) {  // (Mods > Comfort > Darkening of Tristram Look;
     return on;
 }
 int d3_mods_fn(Cpu *c, uint64_t addr) {
-    if (t_pass == addr) { t_pass = 0; return 0; }  // (call_orig: the game's own function)
+    uint64_t original_addr = addr;
+    if (game_is_d3_276()) {
+        if (addr == MAIN + 0x4f9720) addr = MAIN + 0x4f9820;  // AutoPickup, two-build semantic match.
+        else if (addr == MAIN + 0x489210) addr = MAIN + 0x489280;  // ACDInventoryItemAllowedInSlot, d3hack named symbol.
+        else if (addr == MAIN + 0x503cf0) addr = MAIN + 0x503df0;  // durability function, paired IDA boundary and behavior.
+        else if (addr == MAIN + 0x5281b0) addr = MAIN + 0x5282b0;  // PlayerCanPlayHandicap, d3hack named target.
+        else if (addr == MAIN + 0x775bd0) addr = MAIN + 0x775cd0;  // ChallengeRiftHandleChallengeRewards, d3hack named target.
+        else if (addr == MAIN + 0x7763e0) addr = MAIN + 0x7764e0;  // ChallengeRiftGrantRewardToPlayerIfEligible, d3hack named target.
+        else if (addr == MAIN + 0x8db430) addr = MAIN + 0x8db530;  // DungeonFinderClosingTriggered, two-build table-slot match.
+        else if (addr == MAIN + 0x8127a0) addr = MAIN + 0x8128a0;  // sInitializeWorld, d3hack named target.
+        else if (addr == MAIN + 0x4b8430) addr = MAIN + 0x4b8530;  // Altar can-unlock check, matching IDA boundaries.
+        else if (addr == MAIN + 0x96b3c0) addr = MAIN + 0x96b4c0;  // Altar node cost, matching IDA boundaries.
+        else if (addr == MAIN + 0x6a4a20) addr = MAIN + 0x6a4b20;  // Crafting_GetTransmogSlot, d3hack symbol.
+        else if (addr == MAIN + 0x6a5480) addr = MAIN + 0x6a5580;  // transmog compatibility, two-build IDA semantics.
+        else if (addr == MAIN + 0x4acd00) addr = MAIN + 0x4ace00;  // sModifyItemIfUnlicensed
+        else if (addr == MAIN + 0x4acc30) addr = MAIN + 0x4acd30;  // sDeleteUnlicensedItemsCB
+        else if (addr == MAIN + 0x4ace80) addr = MAIN + 0x4acf80;  // sRemoveUnlicensedTransmogCB
+        else if (addr == MAIN + 0x4aca90) addr = MAIN + 0x4acb90;  // sDeleteUnlicensedCosmetic.
+        else if (addr == MAIN + 0x8a4640) addr = MAIN + 0x8a4740;  // LuaWait, same Wait registration table slot.
+    }
+    if (t_pass == original_addr) { t_pass = 0; return 0; }  // (call_orig: the game's own function)
     init();
     if (g_test_thread && kernel_current_thread_id() == g_test_thread) rift_close_test(c);
     if (g_tour_thread && kernel_current_thread_id() == g_tour_thread) tour_step(c, addr);
@@ -928,7 +1032,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
     }
     case MAIN + F_INSLOT:  // d3hack EquipAny: ACDInventoryItemAllowedInSlot -> no error
         if (!cheat(D3C_EQUIPANY)) return 0;
-        call_orig(c, addr);
+        call_orig(c, original_addr);
         c->x[0] = 0;
         return 1;
     case MAIN + F_ANCIENT: {  // LootRollForAncientLegendary(LootSpecifier *, ACDID looter)
@@ -968,9 +1072,20 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         return 1;
     }
     case MAIN + F_INITWORLD:  // d3hack sInitializeWorld hook: after the world is set up, on the local server
+        g_srv_thread = kernel_current_thread_id();  // pets' Nephalem Glory and the local server's periodic update hook
+        if (game_is_d3_276()) {
+            if (!(g_cheats & (D3C_GOD | D3C_DBGFLAGS | D3C_COSMETICS)) && !g_stash) return 0;
+            call_orig(c, original_addr);
+            if ((gcall3(c, F_SRVLOCAL, 0, 0, 0) & 1) && !(gcall3(c, F_STARTUP, 0, 0, 0) & 1)) {
+                if (g_cheats & D3C_GOD) enable_god(c);
+                if (g_cheats & D3C_DBGFLAGS) flags_are_fun();
+                if (g_cheats & D3C_COSMETICS) unlock_cosmetics_276(c);
+                if (g_stash) stash_grow(c);
+            }
+            return 1;
+        }
         if (getenv("D3_TEST_RIFT_CLOSE")) g_test_thread = kernel_current_thread_id();  // (the server side: rift_close_test)
         if (getenv("D3_TEST_TOUR")) g_tour_thread = kernel_current_thread_id();  // (the server side: tour_step)
-        g_srv_thread = kernel_current_thread_id();  // (the server side: the pets' Nephalem Glory, GitHub #62)
         if (!(g_cheats & (D3C_GOD | D3C_DBGFLAGS | D3C_COSMETICS)) && !g_stash && !g_settings.d3_amiibo &&
             !getenv("D3_TMOG_SCAN") && !getenv("D3_TEST_LOOK")) return 0;
         call_orig(c, addr);
@@ -1028,10 +1143,8 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         // at 0x4f99dc / 0x4f99ec only reached the end of it: gear and gems left earlier, at their item type's own "auto
         // pickup" flag (main+0x4f9944), so nothing but gold and materials was picked up (GitHub #15)
         if (!cheat(D3C_AUTOPICKUP)) {
-            // Mods > Pick Up Legendaries Automatically (idea from NSD3Recomp, own code): the game's answer, or yes for a
-            // legendary / set item (ItemIsLegendary 0x4f48e0, ItemIsSetItem 0x4f53b0) that has no "no auto pickup"
-            // attribute (0xfffff071: set by ACDInventoryDrop on an item the player drops)
-            if (!(g_settings.d3_extras & D3X_LEG_PICKUP)) return 0;
+            // The extra's helper addresses are not yet version-routed; keep it unavailable on 2.7.6.
+            if (game_is_d3_276() || !(g_settings.d3_extras & D3X_LEG_PICKUP)) return 0;
             uint64_t acd = c->x[0];
             call_orig(c, addr);
             if (c->x[0] & 1) return 1;
@@ -1178,7 +1291,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         if (!hands && !logit) return 0;
         uint32_t gbid = (uint32_t)c->x[0];
         uint64_t lr = c->x[30];
-        call_orig(c, addr);
+        call_orig(c, original_addr);
         int32_t slot = (int32_t)c->x[0], to = slot;
         if (hands && (slot == 3 || slot == 4 || slot == 0x12)) to = 3;
         c->x[0] = (uint32_t)to;
@@ -1221,7 +1334,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         if (!cheat(D3C_TMOG_HANDS)) return 0;
         uint64_t item = c->x[0], player = c->x[2];
         uint32_t look = (uint32_t)c->x[1], unlocked_only = (uint32_t)c->x[3];
-        call_orig(c, addr);
+        call_orig(c, original_addr);
         if ((uint32_t)c->x[0] || look == 0xffffffffu || !item) return 1;
         t_tmog_raw = true;
         int32_t si = (int32_t)gcall3(c, F_TMOG_SLOT, LD32(item + 0x3c), 0, 0), sl = (int32_t)gcall3(c, F_TMOG_SLOT, look, 0, 0);
@@ -1250,7 +1363,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         if (!cheat(D3C_ALTAR)) return 0;
         uint64_t acd = c->x[0];
         uint32_t node = (uint32_t)c->x[1];
-        call_orig(c, addr);
+        call_orig(c, original_addr);
         if (acd && node < 30 && (uint32_t)c->x[0] != 0xffffffffu) {
             if (getenv("D3_MODS_LOG")) { static int n; if (n++ < 20) LOG("[d3mods] altar node %u: %#x -> ok\n", node, (uint32_t)c->x[0]); }
             c->x[0] = 0xffffffffu;
@@ -1321,6 +1434,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         // + the maximum on repair (main+0x8804e0). Items Don't Wear Out skips the losses; repairs still work (GitHub #22)
         int32_t delta = (int32_t)c->x[2];
         bool skip = delta < 0 && cheat(D3C_NOWEAR);
+        if (game_is_d3_276()) return skip ? 1 : 0;  // preserve exact behavior without 2.7.7 logging helper calls.
         if (!getenv("D3_MODS_LOG")) return skip ? 1 : 0;
         uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], item = a1;  // (test log: the item's DURABILITY_CUR before
         uint32_t key = A_DURABILITY_CUR | 0xfffff000u;                  // and after; the raw value)
@@ -1461,7 +1575,7 @@ static void lua_set_num(uint64_t tv, double v) { uint64_t u; memcpy(&u, &v, 8); 
 enum { F_LUA_THROW = 0xb20d40, LUA_ERRORJMP = 0xa8 };
 extern __thread int d3_lua_error_test;
 static void lua_error_test(Cpu *c) {
-    if (!d3_lua_error_test) return;
+    if (!d3_lua_error_test || game_is_d3_276()) return;  // test-only 2.7.7 throw target is not mapped for 2.7.6.
     d3_lua_error_test = 0;
     if (!c->x[0] || !LD64(c->x[0] + LUA_ERRORJMP)) { LOG("[d3mods] test: no Lua catch open at this Wait\n"); return; }
     LOG("[d3mods] test: a Lua error raised (lua_State %llx)\n", (unsigned long long)c->x[0]);
@@ -1738,19 +1852,62 @@ static int cr_hook(Cpu *c, uint64_t addr) {
 }
 
 // ---- XVars, on the game's main thread (input.c fill_state)
+static uint32_t xvar_pointer_slot_276(uint32_t var) {
+    switch (var) {
+    case V_SEASON_NUM: return P_SEASON_NUM_276;
+    case V_SEASON_STATE: return P_SEASON_STATE_276;
+    case V_SEASON_OVR: return P_SEASON_OVR_276;
+    case V_EV_ENABLED: return P_EV_ENABLED_276;
+    case V_EV_SEASONONLY: return P_EV_SEASONONLY_276;
+    case 0x18ffa70: return P_EV_ANNIV_276;  // AnniversaryEnabled
+    case V_EGG_FLAG: return P_EV_EGG_276;   // EasterEggWorldEnabled
+    case V_CR_ENABLED: return P_CR_ENABLED_276;
+    default: return 0;  // the 18 community-event objects remain direct main offsets in 2.7.6
+    }
+}
+static bool xvar_address_ok(uint64_t addr, uint32_t room) {
+    return addr >= MAIN + 0x10000 && addr <= MAIN + 0x2000000 - room && !(addr & 7);
+}
+static uint64_t xvar_address(uint32_t var) {
+    uint64_t addr = MAIN + var;
+    if (game_is_d3_276()) {
+        uint32_t slot = xvar_pointer_slot_276(var);
+        if (slot) addr = M64(slot);
+    }
+    return xvar_address_ok(addr, 0xb8) ? addr : 0;
+}
+static uint64_t xvar_time_address(uint32_t direct, uint32_t pointer_slot) {
+    uint64_t addr = game_is_d3_276() ? M64(pointer_slot) : MAIN + direct;
+    return xvar_address_ok(addr, sizeof(int64_t)) ? addr : 0;
+}
 static bool xvar_ok(uint32_t var, uint32_t vt_got, const char *name) {
-    uint64_t vt = M64(var), want = M64(vt_got) + 0x10;
-    if (vt != want) return false;  // (not built yet, or not this class)
-    return !strncmp((const char *)(uintptr_t)(MAIN + var + 8), name, 0x40);
+    uint64_t addr = xvar_address(var);
+    if (!addr) return false;
+    if (!game_is_d3_276()) {
+        uint64_t vt = M64((uint32_t)(addr - MAIN)), want = M64(vt_got) + 0x10;
+        if (vt != want) return false;  // (not built yet, or not this class)
+    }
+    return !strncmp((const char *)(uintptr_t)(addr + 8), name, 0x40);
 }
 static void call_set(Cpu *c, uint64_t fn, uint32_t var, uint32_t v) {
+    uint64_t addr = xvar_address(var);
+    if (!addr) return;
     Cpu save = *c;
-    c->x[0] = MAIN + var, c->x[1] = v, c->x[2] = 3;
+    c->x[0] = addr, c->x[1] = v, c->x[2] = 3;
+    if (game_is_d3_276()) fn = fn == F_BOOL_SET_277 ? F_BOOL_SET_276 : F_U32_SET_276;
     guest_call(c, MAIN + fn);
     *c = save;
 }
-static void set_bool(Cpu *c, uint32_t var, int v) { if ((M8(var + 0xb0) & 1) != (v & 1)) call_set(c, F_BOOL_SET, var, (uint32_t)v); }
-static void set_u32(Cpu *c, uint32_t var, uint32_t v) { if (M32(var + 0xb0) != v) call_set(c, F_U32_SET, var, v); }
+static void set_bool(Cpu *c, uint32_t var, int v) {
+    uint64_t addr = xvar_address(var);
+    if (addr && ((*(volatile uint8_t *)(uintptr_t)(addr + 0xb0) & 1) != (v & 1)))
+        call_set(c, F_BOOL_SET_277, var, (uint32_t)v);
+}
+static void set_u32(Cpu *c, uint32_t var, uint32_t v) {
+    uint64_t addr = xvar_address(var);
+    if (addr && *(volatile uint32_t *)(uintptr_t)(addr + 0xb0) != v)
+        call_set(c, F_U32_SET_277, var, v);
+}
 
 // D3_TEST_RIFT_CLOSE=<frame> (test of No Rift Close Timer without clearing a rift): from that frame, at a script's next
 // Wait (the scripts' thread, the game's server side; from the main thread it crashed in main+0x777c00), the binding
@@ -2531,7 +2688,8 @@ static void amiibo_cooldown(void) {
 // (main+0x221570: main+0x4afb0(player, 0x40000) - the account, profile and hero, as a save job for its file-writer
 // thread), on the game's main thread (d3_mods_pump), and waits (at most ~10 s) for that save to be committed.
 // PC Settings' Quit to Title Screen too (runtime/ui/menu.mm, before the reboot).
-enum { F_SAVE_PLAYER = 0x04afb0, F_PLAYER_BY_INDEX = 0x520360, SAVE_ON_QUIT = 0x40000 };
+enum { F_SAVE_PLAYER = 0x04afb0, F_PLAYER_BY_INDEX_277 = 0x520360, SAVE_ON_QUIT = 0x40000 };
+static uint32_t player_by_index_fn(void) { return F_PLAYER_BY_INDEX_277; }
 static _Atomic int g_quit_save;  // 1: asked (the window's thread), 2: done (the game's main thread)
 static void quit_save_pump(Cpu *c) {
     // D3_TEST_QUIT_AT=<frame>: close the window then (hidden test runs have none to close). <frame>:restart: as the
@@ -2560,8 +2718,8 @@ static void quit_save_pump(Cpu *c) {
         test_look_all(c, "before the quit save");
         *c = saved;
     }
-    for (uint32_t i = 0; i < 4; i++)  // (the local players; main+0x520360: the player with that index, or none)
-        if (gcall3(c, F_PLAYER_BY_INDEX, i, 0, 0)) gcall3(c, F_SAVE_PLAYER, i, SAVE_ON_QUIT, 0);
+    for (uint32_t i = 0; i < 4; i++)  // (the local players; PlayerGetByControllerIndex: 2.7.7 main+0x520360 / 2.7.6 main+0x520260)
+        if (gcall3(c, player_by_index_fn(), i, 0, 0)) gcall3(c, F_SAVE_PLAYER, i, SAVE_ON_QUIT, 0);
     *c = saved;
     atomic_store(&g_quit_save, 2);
 }
@@ -2750,7 +2908,9 @@ void d3_mods_pump(Cpu *c) {
     if (state < 0) return;
     if (state == 0) {
         if (++polls < 30) return;  // (the game's static constructors build the XVars early; a moment after the first polls)
-        bool ok = M32(F_BOOL_SET) == 0xf81d0ff5u && M32(F_U32_SET) == 0xf81d0ff5u;
+        uint32_t bool_set = game_is_d3_276() ? F_BOOL_SET_276 : F_BOOL_SET_277;
+        uint32_t u32_set = game_is_d3_276() ? F_U32_SET_276 : F_U32_SET_277;
+        bool ok = M32(bool_set) == 0xf81d0ff5u && M32(u32_set) == 0xf81d0ff5u;
         if (ok && g_season)
             ok = xvar_ok(V_SEASON_NUM, GOT_VT_U32, "Num") && xvar_ok(V_SEASON_STATE, GOT_VT_U32, "State") &&
                  xvar_ok(V_SEASON_OVR, GOT_VT_BOOL, "OverrideEnabled");
@@ -2759,7 +2919,9 @@ void d3_mods_pump(Cpu *c) {
         if (ok && g_buffs)
             ok = xvar_ok(V_EV_ENABLED, GOT_VT_BOOL, "CommunityEventEnabled") &&
                  xvar_ok(V_EV_SEASONONLY, GOT_VT_BOOL, "CommunityEventSeasonOnly");
-        if (ok && g_cr) ok = M64(GOT_CR_ENABLED) == MAIN + V_CR_ENABLED && xvar_ok(V_CR_ENABLED, GOT_VT_BOOL, "ChallengeRiftEnabled");
+        if (ok && g_cr)
+            ok = (game_is_d3_276() || M64(GOT_CR_ENABLED) == MAIN + V_CR_ENABLED) &&
+                 xvar_ok(V_CR_ENABLED, GOT_VT_BOOL, "ChallengeRiftEnabled");
         if (!ok) {
             if (polls < 600) return;  // (try for ~10 s)
             LOG("[d3mods] the game's season XVars are not where they were expected: season / buffs off\n");
@@ -2783,12 +2945,17 @@ void d3_mods_pump(Cpu *c) {
             if (g_buffs >> i & 1) {
                 set_bool(c, k_buffs[i].var, 1);
                 community |= k_buffs[i].community != 0;
-                if (!strcmp(k_buffs[i].key, "eggworld")) M32(V_EGG_FLAG) = 1;
+                if (!strcmp(k_buffs[i].key, "eggworld"))
+                    *(volatile uint32_t *)(uintptr_t)(MAIN + (game_is_d3_276() ? V_EGG_FLAG_276 : V_EGG_FLAG)) = 1;
             }
         if (community) {
-            volatile int64_t *t0 = (volatile int64_t *)(uintptr_t)(MAIN + V_BUFF_START);
-            volatile int64_t *t1 = (volatile int64_t *)(uintptr_t)(MAIN + V_BUFF_END);
-            if (!*t0 || !*t1 || *t1 <= *t0) *t0 = 1, *t1 = INT64_MAX;  // (the buff window, unset offline: always)
+            uint64_t t0 = xvar_time_address(V_BUFF_START, P_BUFF_START_276);
+            uint64_t t1 = xvar_time_address(V_BUFF_END, P_BUFF_END_276);
+            if (t0 && t1) {
+                volatile int64_t *start = (volatile int64_t *)(uintptr_t)t0;
+                volatile int64_t *end = (volatile int64_t *)(uintptr_t)t1;
+                if (!*start || !*end || *end <= *start) *start = 1, *end = INT64_MAX;  // offline: always in the buff window
+            }
             set_bool(c, V_EV_SEASONONLY, 0);
             set_bool(c, V_EV_ENABLED, 1);
         }

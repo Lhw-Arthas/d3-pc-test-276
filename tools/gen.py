@@ -805,8 +805,8 @@ def main():
         if d3_276:
             import d3_gen_patch_276
             D3_PATCH = d3_gen_patch_276
-            # This narrow patch module uses only its individually verified instruction variants and no 2.7.7 entry hooks.
-            RANDO_CODE, VARIANT_FN, D3_ENTRY = {}, 'd3_mods_word', set()
+            # Only evidence-backed 2.7.6 entry hooks are enabled, with full boundary coverage checked below.
+            RANDO_CODE, VARIANT_FN, D3_ENTRY = {}, 'd3_mods_word', set(d3_gen_patch_276.MOD_ENTRIES)
             for off, (orig, alts) in d3_gen_patch_276.D3_VARIANT_SITES.items():
                 w = m.nso.u32(off)
                 if w != orig:
@@ -837,6 +837,10 @@ def main():
         label, build_id = game_addresses.VERSIONS[version]
         print(f'{args.name}: game version {label} (build {build_id[:16]}), address table {version}', file=sys.stderr)
     starts = m.boundaries()
+    if d3_276:
+        missing_entries = sorted(off for off in D3_ENTRY if m.base + off not in starts)
+        if missing_entries:
+            sys.exit(f"main: 2.7.6 D3 entry-hook targets were not found: {', '.join(f'{off:#x}' for off in missing_entries)}")
     hle = {}
     if args.hle and os.path.exists(args.hle):
         want = {l.strip() for l in open(args.hle) if l.strip() and not l.startswith('#')}

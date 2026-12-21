@@ -113,11 +113,15 @@ def check_sources(workspace: Path) -> list[str]:
         if len(branches) == 2:
             patch_276_branch, patch_277_branch = branches
             _check("import d3_gen_patch_276" in patch_276_branch and
-                   "RANDO_CODE, VARIANT_FN, D3_ENTRY = {}, 'd3_mods_word', set()" in patch_276_branch and
+                   "RANDO_CODE, VARIANT_FN, D3_ENTRY = {}, 'd3_mods_word', set(d3_gen_patch_276.MOD_ENTRIES)" in patch_276_branch and
                    "D3_VARIANT_SITES.items()" in patch_276_branch and
                    "expected {orig:#010x}" in patch_276_branch and
-                   "MOD_VARIANTS" not in patch_276_branch and "MOD_ENTRIES" not in patch_276_branch,
-                   "2.7.6 patcher must remain isolated from 2.7.7 variants and entry hooks")
+                   "MOD_VARIANTS" not in patch_276_branch,
+                   "2.7.6 patcher must use its isolated, individually verified variants and entry hooks")
+            _check("MOD_ENTRIES = {0x066b10, 0x4edc0, 0x185aa0, 0x185f70, 0x4b8430, 0x4f9720, 0x489210, 0x503cf0, 0x5281b0, 0x775bd0, 0x7763e0, 0x8db430, 0x8127a0, 0x96b3c0, 0x6a4a20, 0x6a5480, 0x4acd00, 0x4acc30, 0x4ace80, 0x4aca90, 0x8a4640}" in patch_276_py and
+                   "2.7.6 D3 entry-hook targets were not found" in gen_py and
+                   "m.base + off not in starts" in gen_py,
+                   "2.7.6 D3 entry-hook targets must be explicit and fail closed if a function entry is missing")
             _check("import d3_gen_patch" in patch_277_branch and
                    "set(d3_gen_patch.MOD_ENTRIES)" in patch_277_branch and
                    "d3_gen_patch.MOD_VARIANTS.items()" in patch_277_branch,
@@ -181,6 +185,22 @@ def check_sources(workspace: Path) -> list[str]:
            closing_row.get("match_method") == "ida_semantic_context" and
            "ida_verified_f_closing_276.json" in closing_row.get("cross_checks", {}).get("ida_276_277", []),
            "F_CLOSING mapping must bind its two-build semantic/table-slot evidence")
+    wait_evidence = json.loads(_read(workspace / "ida_verified_f_wait_276.json"))
+    wait_row = mapping_rows.get("0x8a4740", {})
+    _check(wait_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           wait_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           wait_evidence.get("analysis_base") == "0x7100000000" and
+           wait_evidence.get("site", {}).get("offset_277", "").lower() == "0x8a4740" and
+           wait_evidence.get("site", {}).get("offset_276", "").lower() == "0x8a4640" and
+           wait_evidence.get("site", {}).get("function_size_277", "").lower() == "0xb0" and
+           wait_evidence.get("site", {}).get("function_size_276", "").lower() == "0xb0" and
+           wait_evidence.get("site", {}).get("referencing_table_slot_offset", "").lower() == "0x10fd448" and
+           "same main+0x10FD448" in wait_evidence.get("cross_checks", {}).get("ida_276_277", "") and
+           wait_row.get("address_276", "").lower() == "0x8a4640" and
+           wait_row.get("confidence_status") == "unique" and
+           wait_row.get("match_method") == "ida_semantic_context" and
+           any("ida_verified_f_wait_276.json" in item for item in wait_row.get("cross_checks", {}).get("ida_276_277", [])),
+           "F_WAIT mapping must bind paired LuaWait semantics and its two-build table slot")
     warp_evidence = json.loads(_read(workspace / "ida_verified_player_warp_276.json"))
     warp_row = mapping_rows.get("0x8c18d0", {})
     _check(warp_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
@@ -249,19 +269,39 @@ def check_sources(workspace: Path) -> list[str]:
            "d3_pause_entry_shown(int id)" in pause_runtime,
            "pause-menu patches must use the verified function, helper, and complete fail-closed coverage")
     _check("D3_VARIANT_SITES = {" in patch_276_py and
+           "0x9E3250: (0x1E380018, (0x52800018,))" in patch_276_py and
+           "0x7396D0: (0x1E28CD20, (0x1E2703E0,))" in patch_276_py and
            "0x40F9B0: (0x11025908, (0x11001508,))" in patch_276_py and
+           "0x8874D0: (0xD101C3FF, (0xD65F03C0,))" in patch_276_py and
            "0x1DCFA4: (0x1101E108, (0x11000508,))" in patch_276_py and
+           "0x349B98:" in patch_276_py and "0x7DF958:" in patch_276_py and
+           "0x1BD07C:" in patch_276_py and "0x358A78:" in patch_276_py and
            "def note_variant_applied(offset: int)" in patch_276_py and
            "unexpected instruction-variant site" in patch_276_py and
-           "blacksmith instant-craft instruction-variant site was rendered more than once" in patch_276_py and
-           "blacksmith instant-craft instruction-variant target was not rendered" in patch_276_py and
-           "instant-enchant instruction-variant target was not rendered" in patch_276_py and
+           "instruction-variant coverage missing=" in patch_276_py and
+           "expected every registered site exactly once" in patch_276_py and
            "if D3_PATCH and hasattr(D3_PATCH, 'note_variant_applied')" in gen_py,
-           "2.7.6 instruction variants must be exact-word checked and individually generation-covered")
+           "2.7.6 cheat instruction variants must be exact-word checked and generation-covered")
+    portal_evidence = json.loads(_read(workspace / "ida_verified_portal_cast_276.json"))
+    portal_row = mapping_rows.get("0x9e3350", {})
+    _check(portal_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           portal_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           portal_evidence.get("analysis_base") == "0x7100000000" and
+           portal_evidence.get("site", {}).get("offset_277") == "0x9e3350" and
+           portal_evidence.get("site", {}).get("offset_276") == "0x9e3250" and
+           portal_evidence.get("site", {}).get("original_word_276") == "0x1e380018" and
+           portal_evidence.get("site", {}).get("replacement_word") == "0x52800018" and
+           portal_row.get("address_276", "").lower() == "0x9e3250" and
+           portal_row.get("confidence_status") == "unique" and
+           portal_row.get("match_method") == "exact" and
+           "d3hack_main_module_offset" in str(portal_row.get("cross_checks", {}).get("d3hack", [])),
+           "2.7.6 portal cheat mapping must bind exact instruction words, both build IDs and d3hack evidence")
     _check("tools/d3_gen_patch_276.py" in makefile and "'d3_gen_patch_276'" in lasgen_spec,
            "2.7.6 patcher must be included in GameLib identity and frozen generator imports")
-    _check("int d3_mods_season(void);" in mods_h and bool(re.search(r"int\s+d3_mods_season\s*\(void\)\s*\{", mods_c)),
-           "2.7.6 generated patch must call an existing runtime season API")
+    _check("int d3_mods_season(void);" in mods_h and bool(re.search(r"int\s+d3_mods_season\s*\(void\)\s*\{", mods_c)) and
+           "int d3_mods_offline_online(void);" in patch_276_py and
+           bool(re.search(r"int\s+d3_mods_offline_online\s*\(void\)\s*\{", mods_c)),
+           "2.7.6 generated patches must call existing season/Challenge-Rift compatibility APIs")
     _check("d3_mods_season() > 0" in patch_276_py and "L_7000492ef0:;" in patch_276_py and
            "L_7000492f04:;" in patch_276_py,
            "2.7.6 SeasonDrop patch must use the validated source/target labels")
@@ -439,6 +479,18 @@ def check_sources(workspace: Path) -> list[str]:
     _check('D3MainVersion wanted = pass == 0 ? D3_MAIN_277 : D3_MAIN_276;' in setup_c,
            "setup must prefer the still-supported 2.7.7 runtime if both updates are present")
 
+
+    _check("static uint32_t gcall_fn(uint32_t fn)" in mods_c and
+           "if (!game_is_d3_276()) return fn;" in mods_c and
+           "default: return 0;  // 2.7.6 must not call an unverified 2.7.7 helper address." in mods_c and
+           "uint32_t target = gcall_fn(fn);" in mods_c and
+           "if (!target) { c->x[0] = 0; return 0; }" in mods_c and
+           "guest_call(c, MAIN + target);" in mods_c and
+           "case 0x4afb0: return 0x4afb0;" in mods_c and
+           "case 0x520360: return 0x520260;" in mods_c and
+           "case 0x72e090: return 0x72df90;" in mods_c and
+           mods_c.index("if (!target) { c->x[0] = 0; return 0; }") < mods_c.index("guest_call(c, MAIN + target);"),
+           "2.7.6 helper dispatch must reject unmapped targets and clear x0 before any guest call")
 
     accepted_d3_276 = re.search(r'if\s*\(\s*!strcmp\s*\(\s*v->key\s*,\s*"d3_2_7_6"\s*\)\s*\)\s*\{(?P<body>.*?)\n\s*\}', runtime_c, re.S)
     _check(accepted_d3_276 is not None and
