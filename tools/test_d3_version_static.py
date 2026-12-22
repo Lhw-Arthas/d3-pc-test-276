@@ -2372,6 +2372,20 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._pause_menu_applied = {i: 1 for i in range(1, 6)}
         self.patcher.check_applied()
 
+    def test_offline_season_created_gate_accepts_intervening_generated_statement(self):
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            f'{self.patcher.SEASON_CREATED_ORIGINAL}'
+            '    c->x[23] = (uint64_t)(c->x[23]);\n'
+            f'{self.patcher.SEASON_CREATED_SUFFIX}'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_036_intervening.c", source)
+        self.assertIn("c->x[23] = (uint64_t)(c->x[23]);", patched)
+        self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
+        self.assertEqual(self.patcher.apply_text("main_036_intervening.c", patched), patched)
+
     def test_offline_season_created_gate_requires_full_generation_coverage(self):
         self.patcher._applied = True
         self.patcher._season_entries_applied = {1, 2}

@@ -47,7 +47,10 @@ SEASON_INIT_PATCHED_ANCHOR = (
     + SEASON_INIT_RETURN
 )
 # These sites are interior instructions, not generated basic-block labels.
-# Match the verified 2.7.6 function and the exact adjacent generated-C sequence.
+# Match the verified 2.7.6 function and the exact semantic sequence. Generator
+# versions may place an unrelated translated statement between the two loads;
+# the fallback below preserves that statement while still requiring the exact
+# verified load, successor condition and same-function ordering.
 SEASON_CREATED_ENTRY = "void f_70001bd030(Cpu *c) {"
 SEASON_CREATED_ORIGINAL = (
     "    { uint64_t ea = c->x[8] + 0x90ull; uint64_t v = LD32(ea); c->x[21] = (uint64_t)(v); }\n"
@@ -56,8 +59,27 @@ SEASON_CREATED_SUFFIX = (
     "    { uint64_t ea = c->x[0] + 0x18ull; uint64_t v = LD64(ea); c->x[22] = (uint64_t)(v); }\n"
     "    if (c->x[22] == 0) { goto L_70001bd14c; }\n"
 )
-SEASON_CREATED_ANCHOR = SEASON_CREATED_ORIGINAL + SEASON_CREATED_SUFFIX
+SEASON_CREATED_LOAD_RE = re.compile(
+    r"^(?:"
+    r"[ \t]*\{[ \t]*uint64_t[ \t]+ea[ \t]*=[ \t]*c->x\[8\][ \t]*\+[ \t]*0x90ull;"
+    r"[ \t]*uint64_t[ \t]+v[ \t]*=[ \t]*LD32\(ea\);"
+    r"[ \t]*c->x\[21\][ \t]*=[ \t]*\(uint64_t\)[ \t]*\(v\)[ \t]*;[ \t]*\}"
+    r"|[ \t]*c->x\[21\][ \t]*=[ \t]*LD32\(c->x\[8\][ \t]*\+[ \t]*0x90ull\)[ \t]*;"
+    r")\r?\n",
+    re.MULTILINE,
+)
+SEASON_CREATED_SUFFIX_RE = re.compile(
+    r"^(?:"
+    r"[ \t]*\{[ \t]*uint64_t[ \t]+ea[ \t]*=[ \t]*c->x\[0\][ \t]*\+[ \t]*0x18ull;"
+    r"[ \t]*uint64_t[ \t]+v[ \t]*=[ \t]*LD64\(ea\);"
+    r"[ \t]*c->x\[22\][ \t]*=[ \t]*\(uint64_t\)[ \t]*\(v\)[ \t]*;[ \t]*\}"
+    r"|[ \t]*c->x\[22\][ \t]*=[ \t]*LD64\(c->x\[0\][ \t]*\+[ \t]*0x18ull\)[ \t]*;"
+    r")\r?\n"
+    r"^[ \t]*if[ \t]*\([ \t]*c->x\[22\][ \t]*==[ \t]*0[ \t]*\)[ \t]*\{[ \t]*goto[ \t]+L_70001bd14c;[ \t]*\}\r?\n",
+    re.MULTILINE,
+)
 SEASON_CREATED_TAG = "/* d3_gen_patch_276.py: season created */"
+SEASON_CREATED_ANCHOR = SEASON_CREATED_ORIGINAL + SEASON_CREATED_SUFFIX
 SEASON_CREATED_PATCHED_ANCHOR = (
     "    { int season_ = d3_mods_season(); if (season_ > 0) { c->x[21] = (uint32_t)season_; } else {\n"
     + SEASON_CREATED_ORIGINAL
@@ -358,6 +380,31 @@ def _function_region(text: str, position: int):
     return current, closing.end()
 
 
+def _season_created_fallback_matches(body: str):
+    loads = list(SEASON_CREATED_LOAD_RE.finditer(body))
+    suffixes = list(SEASON_CREATED_SUFFIX_RE.finditer(body))
+    if len(loads) != 1 or len(suffixes) != 1 or loads[0].start() >= suffixes[0].start():
+        return None
+    return loads[0], suffixes[0]
+
+
+def _season_created_fallback_patch(load: str) -> str:
+    return (
+        "    { int season_ = d3_mods_season(); if (season_ > 0) { c->x[21] = (uint32_t)season_; } else {\n"
+        + load
+        + f"    }} }}  {SEASON_CREATED_TAG}\n"
+    )
+
+
+def _season_created_tagged_fallback_valid(body: str) -> bool:
+    matches = _season_created_fallback_matches(body)
+    if matches is None or body.count(SEASON_CREATED_TAG) != 1:
+        return False
+    load, suffix = matches
+    patch = _season_created_fallback_patch(load.group(0))
+    return body.count(patch) == 1 and load.end() <= body.find(SEASON_CREATED_TAG) < suffix.start()
+
+
 def _validate_target(fn: str, text: str, position: int) -> None:
     region = _function_region(text, position)
     if region is None:
@@ -627,10 +674,13 @@ def apply_text(fn: str, text: str) -> str:
         start, end = region
         body = text[start:end]
         _require_declaration(fn, text, SEASON_DECL, "season-created hook")
-        if (body.count(SEASON_CREATED_PATCHED_ANCHOR) != 1 or
-                text.count(SEASON_CREATED_PATCHED_ANCHOR) != 1 or
-                body.count(SEASON_CREATED_ORIGINAL) != 1 or
-                text.count(SEASON_CREATED_ORIGINAL) != 1):
+        exact_layout = (
+            body.count(SEASON_CREATED_PATCHED_ANCHOR) == 1 and
+            text.count(SEASON_CREATED_PATCHED_ANCHOR) == 1 and
+            body.count(SEASON_CREATED_ORIGINAL) == 1 and
+            text.count(SEASON_CREATED_ORIGINAL) == 1
+        )
+        if not exact_layout and not _season_created_tagged_fallback_valid(body):
             raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched season-created layout is incomplete or ambiguous")
         _season_created_applied += 1
     elif SEASON_CREATED_ENTRY in text:
@@ -642,9 +692,16 @@ def apply_text(fn: str, text: str) -> str:
             raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season-created target")
         start, end = region
         body = text[start:end]
-        if body.count(SEASON_CREATED_ANCHOR) != 1 or text.count(SEASON_CREATED_ANCHOR) != 1:
+        exact_layout = body.count(SEASON_CREATED_ANCHOR) == 1 and text.count(SEASON_CREATED_ANCHOR) == 1
+        fallback = _season_created_fallback_matches(body)
+        if fallback is None and not exact_layout:
             raise SystemExit(f"d3_gen_patch_276: {fn}: verified 2.7.6 season-created sequence is missing or ambiguous")
-        text = text[:start] + body.replace(SEASON_CREATED_ANCHOR, SEASON_CREATED_PATCHED_ANCHOR, 1) + text[end:]
+        if exact_layout:
+            patched_body = body.replace(SEASON_CREATED_ANCHOR, SEASON_CREATED_PATCHED_ANCHOR, 1)
+        else:
+            load, _suffix = fallback
+            patched_body = body[:load.start()] + _season_created_fallback_patch(load.group(0)) + body[load.end():]
+        text = text[:start] + patched_body + text[end:]
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
         if SEASON_DECL not in text:
             if include:
