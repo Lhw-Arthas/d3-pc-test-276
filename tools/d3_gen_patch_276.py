@@ -491,10 +491,23 @@ def _check_tagged_insertion_has_no_orphan(fn: str, text: str, insertion: str, la
         )
 
 
+def _declaration_counts_at_file_scope(text: str, declaration: str):
+    counts = []
+    for statement in declaration.splitlines():
+        if ";" not in statement:
+            continue
+        prototype = statement[:statement.index(";") + 1]
+        # Generated instruction variants may contain an indented `extern`
+        # declaration inside a function. Only an unindented prototype is a
+        # chunk-level declaration visible to later generated functions.
+        top_level = re.compile(r"^" + re.escape(prototype) + r"[^\n]*$", re.MULTILINE)
+        counts.append(len(top_level.findall(text)))
+    return counts
+
+
 def _require_declaration(fn: str, text: str, declaration: str, label: str) -> None:
     if declaration == SEASON_DECL:
-        statements = [line[:line.index(";") + 1] for line in declaration.splitlines() if ";" in line]
-        valid = all(text.count(statement) == 1 for statement in statements)
+        valid = all(count == 1 for count in _declaration_counts_at_file_scope(text, declaration))
     else:
         statements = re.findall(r"[^;]+;", declaration)
         valid = text.count(declaration) == 1 and all(text.count(statement) == 1 for statement in statements)
@@ -506,7 +519,10 @@ def _ensure_declaration(fn: str, text: str, declaration: str, label: str) -> str
     missing = []
     for statement in declaration.splitlines(keepends=True):
         prototype = statement[:statement.index(";") + 1]
-        count = text.count(prototype)
+        # An inline `extern` inside a generated function is not a chunk-level
+        # declaration: it can satisfy substring checks but not later functions.
+        top_level = re.compile(r"^" + re.escape(prototype) + r"[^\n]*$", re.MULTILINE)
+        count = len(top_level.findall(text))
         if count > 1:
             raise SystemExit(f"d3_gen_patch_276: {fn}: {label} declaration is missing or duplicated")
         if count == 0:
