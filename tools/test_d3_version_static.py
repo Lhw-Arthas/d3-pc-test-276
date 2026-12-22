@@ -750,8 +750,10 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertIn("2.7.6 word site applied main+%06llx -> %08x", word)
         self.assertIn("return applied ? g_words[i].word : 0;", word)
         pump = source.split("void d3_mods_pump(Cpu *c) {", 1)[1]
-        self.assertLess(pump.index("set_u32(c, V_SEASON_NUM"), pump.index("2.7.6 XVar setter calls issued"))
-        self.assertIn("2.7.6 XVar setter calls issued: season=%d buffs=%#x ChallengeRift=%d", pump)
+        self.assertLess(pump.index("set_u32(c, V_SEASON_NUM"), pump.index("2.7.6 XVar readback:"))
+        self.assertIn("2.7.6 XVar readback: season=%d/%u state=%u override=%u buffs=%#x/%#x ChallengeRift=%u community=%u", pump)
+        self.assertIn("2.7.6 XVar readback mismatch: season_ok=%u buff_missing=%#x challenge_ok=%u community_ok=%u; will retry", pump)
+        self.assertIn("buff_verified |= 1u << i;", pump)
         self.assertIn("static bool logged_276_xvar_writes;", pump)
 
     def test_276_unverified_multiplier_hooks_are_disabled(self):

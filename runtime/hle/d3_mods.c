@@ -3079,8 +3079,49 @@ void d3_mods_pump(Cpu *c) {
     }
     static bool logged_276_xvar_writes;
     if (game_is_d3_276() && !logged_276_xvar_writes) {
-        LOG("[d3mods] 2.7.6 XVar setter calls issued: season=%d buffs=%#x ChallengeRift=%d\n",
-            g_season, g_buffs, g_cr);
-        logged_276_xvar_writes = true;
+        uint64_t num_addr = g_season ? xvar_address(V_SEASON_NUM) : 0;
+        uint64_t state_addr = g_season ? xvar_address(V_SEASON_STATE) : 0;
+        uint64_t override_addr = g_season ? xvar_address(V_SEASON_OVR) : 0;
+        bool season_ok = !g_season ||
+            (num_addr && state_addr && override_addr &&
+             *(volatile uint32_t *)(uintptr_t)(num_addr + 0xb0) == (uint32_t)g_season &&
+             *(volatile uint32_t *)(uintptr_t)(state_addr + 0xb0) == 1 &&
+             (*(volatile uint8_t *)(uintptr_t)(override_addr + 0xb0) & 1));
+        uint32_t buff_verified = 0;
+        for (int i = 0; i < D3_BUFF_COUNT; i++) {
+            if (!(g_buffs >> i & 1)) continue;
+            uint64_t buff_addr = xvar_address(k_buffs[i].var);
+            if (buff_addr && (*(volatile uint8_t *)(uintptr_t)(buff_addr + 0xb0) & 1))
+                buff_verified |= 1u << i;
+        }
+        uint64_t cr_addr = g_cr ? xvar_address(V_CR_ENABLED) : 0;
+        bool cr_ok = !g_cr || (cr_addr && (*(volatile uint8_t *)(uintptr_t)(cr_addr + 0xb0) & 1));
+        bool community_ok = true;
+        unsigned community_enabled = 1;
+        if (g_buffs) {
+            bool community = false;
+            for (int i = 0; i < D3_BUFF_COUNT; i++)
+                if ((g_buffs >> i & 1) && k_buffs[i].community) community = true;
+            if (community) {
+                uint64_t only_addr = xvar_address(V_EV_SEASONONLY);
+                uint64_t enabled_addr = xvar_address(V_EV_ENABLED);
+                community_ok = only_addr && enabled_addr &&
+                    !(*(volatile uint8_t *)(uintptr_t)(only_addr + 0xb0) & 1) &&
+                    (*(volatile uint8_t *)(uintptr_t)(enabled_addr + 0xb0) & 1);
+                community_enabled = community_ok ? 1u : 0u;
+            }
+        }
+        unsigned state_value = state_addr ? *(volatile uint32_t *)(uintptr_t)(state_addr + 0xb0) : 0;
+        unsigned override_value = override_addr ?
+            (unsigned)(*(volatile uint8_t *)(uintptr_t)(override_addr + 0xb0) & 1) : 0;
+        unsigned cr_value = cr_addr ? (unsigned)(*(volatile uint8_t *)(uintptr_t)(cr_addr + 0xb0) & 1) : 0;
+        LOG("[d3mods] 2.7.6 XVar readback: season=%d/%u state=%u override=%u buffs=%#x/%#x ChallengeRift=%u community=%u\n",
+            g_season, num_addr ? *(volatile uint32_t *)(uintptr_t)(num_addr + 0xb0) : 0,
+            state_value, override_value, g_buffs, buff_verified, cr_value, community_enabled);
+        if (!season_ok || buff_verified != g_buffs || !cr_ok || !community_ok)
+            LOG("[d3mods] 2.7.6 XVar readback mismatch: season_ok=%u buff_missing=%#x challenge_ok=%u community_ok=%u; will retry\n",
+                season_ok ? 1u : 0u, g_buffs & ~buff_verified, cr_ok ? 1u : 0u, community_ok ? 1u : 0u);
+        else
+            logged_276_xvar_writes = true;
     }
 }
