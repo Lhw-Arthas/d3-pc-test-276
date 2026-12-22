@@ -1550,6 +1550,15 @@ class D3MenuButtonEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(evidence["selector"]["instruction"], "LDR W8, [X9, X8, LSL#2]")
         self.assertEqual(evidence["selector"]["instruction_word"], "0xB8687928")
+        from lifter import Lifter
+        lifted = Lifter(0x7000000000, "c").lift(
+            int(evidence["selector"]["instruction_word"], 16),
+            int(evidence["selector"]["generator_guest_address"], 16),
+        )
+        self.assertEqual(lifted.kind, "op")
+        self.assertEqual(lifted.code, (
+            "{ uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }"
+        ))
         self.assertIn("CMP W8, #0x1D", evidence["selector"]["following_instructions"])
         self.assertEqual(evidence["cross_checks"]["d3_pc_test"], [])
         self.assertEqual(evidence["cross_checks"]["d3hack"], [])
@@ -1559,7 +1568,7 @@ class D3MenuButtonEvidenceTests(unittest.TestCase):
         self.assertEqual(d3_gen_patch_276.MENU_BUTTON_ENTRY, "void f_7000361780(Cpu *c) {")
         self.assertEqual(
             d3_gen_patch_276.MENU_BUTTON_ID_LOAD,
-            "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint32_t)(v); }\n",
+            "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n",
         )
         self.assertEqual(
             d3_gen_patch_276.MENU_BUTTON_DISPATCH,
@@ -3817,7 +3826,7 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.assertIn(self.patcher.SEASON_DECL, patched)
         misplaced_label = patched.replace(self.patcher.SOURCE_LABEL + "\n", "", 1)
         misplaced_label += "void f_7000493000(Cpu *c) {\n" + self.patcher.SOURCE_LABEL + "\n}\n"
-        with self.assertRaisesRegex(SystemExit, "insertion moved from its verified source label"):
+        with self.assertRaisesRegex(SystemExit, "already-patched SeasonDropUnlock1 escaped its verified function"):
             self.patcher.apply_text("main_moved_source_label.c", misplaced_label)
         self.patcher._menu_applied = True
         self.patcher._menu_label_applied = True

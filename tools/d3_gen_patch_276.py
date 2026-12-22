@@ -207,7 +207,7 @@ MENU_LABEL_INSERT = f"    c->x[0] = d3_menu_label_id((uint32_t)c->x[0]);  {MENU_
 # has no generated-C label because +0x36181C is not a basic-block leader.
 MENU_BUTTON_ENTRY = "void f_7000361780(Cpu *c) {"
 MENU_BUTTON_ID_LOAD = (
-    "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint32_t)(v); }\n"
+    "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n"
 )
 MENU_BUTTON_ADDRESS_TAG = "/* d3_gen_patch_276.py: instruction main+0x361818 */"
 MENU_BUTTON_DISPATCH = (
@@ -586,7 +586,7 @@ def apply_text(fn: str, text: str) -> str:
             _reject_orphan_insertion(fn, text, insertion, label)
 
     if TAG in text:
-        _validate_tagged_patch(fn, text, SEASON_DROP1_ENTRY, INSERT, TAG, "SeasonDropUnlock1")
+        _validate_tagged_patch(fn, text, SOURCE_LABEL, INSERT, TAG, "SeasonDropUnlock1")
         if text.count(SOURCE_LABEL) != 1 or text.count(TARGET_LABEL) != 1:
             raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched SeasonDropUnlock1 labels are missing or duplicated")
         if text.count(SOURCE_LABEL + "\n" + INSERT) != 1:
@@ -618,7 +618,7 @@ def apply_text(fn: str, text: str) -> str:
             else:
                 raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place runtime declaration after includes")
         _require_declaration(fn, text, SEASON_DECL, "SeasonDropUnlock1")
-        _validate_tagged_patch(fn, text, SEASON_DROP1_ENTRY, INSERT, TAG, "SeasonDropUnlock1")
+        _validate_tagged_patch(fn, text, SOURCE_LABEL, INSERT, TAG, "SeasonDropUnlock1")
         if text.count(SOURCE_LABEL) != 1 or text.count(TARGET_LABEL) != 1:
             raise SystemExit(f"d3_gen_patch_276: {fn}: SeasonDropUnlock1 labels are missing or duplicated")
         _applied += 1
