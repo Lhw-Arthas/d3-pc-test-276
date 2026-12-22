@@ -238,6 +238,8 @@ static uint32_t g_buffs, g_cheats;
 static float g_move = 1, g_atk = 1;
 static struct { uint64_t addr; uint32_t word; bool gamble; } g_words[NSITES + NXSITES + 16];  // (+ the fixed sites below: 8 today)
 static int g_nwords;
+// One-time per-session proof that an enabled 2.7.6 generated word site actually ran.
+static _Atomic uint64_t g_word_seen_276, g_word_applied_276;
 static void cr_load(void);
 static uint32_t site_offset_276(uint32_t off) {
     // Main-relative targets come from d3hack named sites or the structured 2.7.7->2.7.6 map; local 2.7.6 words are regression-checked.
@@ -394,7 +396,24 @@ static bool gamble_roll(void) {
 uint32_t d3_mods_word(uint64_t addr) {
     init();
     for (int i = 0; i < g_nwords; i++)
-        if (g_words[i].addr == addr) return g_words[i].gamble && !gamble_roll() ? 0 : g_words[i].word;
+        if (g_words[i].addr == addr) {
+            bool applied = !g_words[i].gamble || gamble_roll();
+            if (game_is_d3_276()) {
+                uint64_t bit = 1ull << i;
+                uint64_t seen = atomic_fetch_or_explicit(&g_word_seen_276, bit, memory_order_relaxed);
+                if (!applied) {
+                    if (!(seen & bit))
+                        LOG("[d3mods] 2.7.6 word site hit main+%06llx: original instruction kept (conditional roll)\n",
+                            (unsigned long long)(addr - MAIN));
+                } else {
+                    uint64_t active = atomic_fetch_or_explicit(&g_word_applied_276, bit, memory_order_relaxed);
+                    if (!(active & bit))
+                        LOG("[d3mods] 2.7.6 word site applied main+%06llx -> %08x\n",
+                            (unsigned long long)(addr - MAIN), g_words[i].word);
+                }
+            }
+            return applied ? g_words[i].word : 0;
+        }
     return 0;
 }
 
@@ -3057,5 +3076,11 @@ void d3_mods_pump(Cpu *c) {
             set_bool(c, V_EV_SEASONONLY, 0);
             set_bool(c, V_EV_ENABLED, 1);
         }
+    }
+    static bool logged_276_xvar_writes;
+    if (game_is_d3_276() && !logged_276_xvar_writes) {
+        LOG("[d3mods] 2.7.6 XVar setter calls issued: season=%d buffs=%#x ChallengeRift=%d\n",
+            g_season, g_buffs, g_cr);
+        logged_276_xvar_writes = true;
     }
 }

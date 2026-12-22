@@ -741,6 +741,19 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertIn("2.7.6 balance query skipped", runtime)
         self.assertIn(0x47ff40, __import__("d3_gen_patch_276").MOD_ENTRIES)
 
+    def test_276_runtime_logs_only_observed_word_overrides_and_xvar_setter_calls(self):
+        source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
+        word = source.split("uint32_t d3_mods_word(uint64_t addr) {", 1)[1].split("// ---- hooks:", 1)[0]
+        self.assertIn("atomic_fetch_or_explicit(&g_word_seen_276", word)
+        self.assertIn("atomic_fetch_or_explicit(&g_word_applied_276", word)
+        self.assertIn("2.7.6 word site hit main+%06llx: original instruction kept (conditional roll)", word)
+        self.assertIn("2.7.6 word site applied main+%06llx -> %08x", word)
+        self.assertIn("return applied ? g_words[i].word : 0;", word)
+        pump = source.split("void d3_mods_pump(Cpu *c) {", 1)[1]
+        self.assertLess(pump.index("set_u32(c, V_SEASON_NUM"), pump.index("2.7.6 XVar setter calls issued"))
+        self.assertIn("2.7.6 XVar setter calls issued: season=%d buffs=%#x ChallengeRift=%d", pump)
+        self.assertIn("static bool logged_276_xvar_writes;", pump)
+
     def test_276_unverified_multiplier_hooks_are_disabled(self):
         source = (ROOT / "runtime/hle/d3_mods.c").read_text(encoding="utf-8")
         self.assertIn("if (g_settings.d3_atk >= 10 && g_settings.d3_atk <= 1000) g_atk = g_settings.d3_atk / 100.0f;", source)
