@@ -1549,6 +1549,7 @@ class D3MenuButtonEvidenceTests(unittest.TestCase):
             0x7000000000 + int(evidence["selector"]["module_offset"], 16),
         )
         self.assertEqual(evidence["selector"]["instruction"], "LDR W8, [X9, X8, LSL#2]")
+        self.assertEqual(evidence["selector"]["instruction_word"], "0xB8687928")
         self.assertIn("CMP W8, #0x1D", evidence["selector"]["following_instructions"])
         self.assertEqual(evidence["cross_checks"]["d3_pc_test"], [])
         self.assertEqual(evidence["cross_checks"]["d3hack"], [])
@@ -1558,7 +1559,7 @@ class D3MenuButtonEvidenceTests(unittest.TestCase):
         self.assertEqual(d3_gen_patch_276.MENU_BUTTON_ENTRY, "void f_7000361780(Cpu *c) {")
         self.assertEqual(
             d3_gen_patch_276.MENU_BUTTON_ID_LOAD,
-            "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n",
+            "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint32_t)(v); }\n",
         )
         self.assertEqual(
             d3_gen_patch_276.MENU_BUTTON_DISPATCH,
@@ -2963,6 +2964,35 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.patcher._menu_applied = True
         with self.assertRaisesRegex(SystemExit, "menu label target was not found"):
             self.patcher.check_applied()
+
+    def test_menu_button_direct_instruction_hook_uses_exact_selector_address_and_owner(self):
+        rendered = self.patcher.render_verified_instruction(
+            0x361818, 0x361780, 0xB8687928, self.patcher.MENU_BUTTON_ID_LOAD.strip()
+        )
+        self.assertEqual(
+            rendered,
+            self.patcher.MENU_BUTTON_ID_LOAD + "    " + self.patcher.MENU_BUTTON_ADDRESS_TAG + "\n"
+            + self.patcher.MENU_BUTTON_INSERT,
+        )
+        source = (
+            '#include "cpu.h"\n'
+            + self.patcher.MENU_BUTTON_ENTRY + "\n"
+            + self.patcher.MENU_BUTTON_TARGET + "\n"
+            + rendered
+            + self.patcher.MENU_BUTTON_BOUNDS_TARGET + "\n}\n"
+        )
+        patched = self.patcher.apply_text("main_071_address_hook.c", source)
+        self.assertIn(self.patcher.MENU_BUTTON_DECL, patched)
+        self.assertIn(self.patcher.MENU_BUTTON_ADDRESS_TAG, patched)
+        self.assertEqual(self.patcher._menu_button_applied, 1)
+        for args in (
+            (0x361818, 0x361784, 0xB8687928, self.patcher.MENU_BUTTON_ID_LOAD.strip()),
+            (0x361818, 0x361780, 0xB8687929, self.patcher.MENU_BUTTON_ID_LOAD.strip()),
+            (0x361818, 0x361780, 0xB8687928, "wrong load"),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(SystemExit, "verified menu-selector instruction/function mismatch"):
+                    self.patcher.render_verified_instruction(*args)
 
     def test_menu_button_patch_inserts_redirect_and_checks_same_function_label(self):
         source = (

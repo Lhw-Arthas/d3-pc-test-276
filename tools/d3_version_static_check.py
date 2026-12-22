@@ -977,7 +977,7 @@ def check_sources(workspace: Path) -> list[str]:
            "void f_70001bf5f0(Cpu *c)" in patch_276_py and
            "SEASON_INIT_TAG = \"/* d3_gen_patch_276.py: season initialized */\"" in patch_276_py and
            "SEASON_CREATED_ENTRY = \"void f_70001bd030(Cpu *c) {\"" in patch_276_py and
-           "VERIFIED_INSTRUCTION_SITES = {0x1BD140}" in patch_276_py and
+           "VERIFIED_INSTRUCTION_SITES = {0x1BD140, 0x361818}" in patch_276_py and
            "def render_verified_instruction(module_offset: int, function_offset: int, word: int, original_code: str):" in patch_276_py and
            "if (D3_PATCH and hasattr(D3_PATCH, 'render_verified_instruction')" in gen_py and
            "a - self.base, entry - self.base, original_word" in gen_py and
@@ -1032,6 +1032,8 @@ def check_sources(workspace: Path) -> list[str]:
            menu_button_evidence.get("selector", {}).get("module_offset", "").lower() == "0x361818" and
            int(menu_button_evidence["selector"]["generator_guest_address"], 16) ==
            0x7000000000 + int(menu_button_evidence["selector"]["module_offset"], 16) and
+           menu_button_evidence.get("selector", {}).get("instruction") == "LDR W8, [X9, X8, LSL#2]" and
+           menu_button_evidence.get("selector", {}).get("instruction_word") == "0xB8687928" and
            menu_button_evidence.get("cross_checks", {}).get("d3_pc_test") == [] and
            menu_button_evidence.get("cross_checks", {}).get("d3hack") == [] and
            "does not independently prove numeric meanings" in menu_button_evidence.get("selector", {}).get("semantic_scope", ""),

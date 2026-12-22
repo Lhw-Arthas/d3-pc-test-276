@@ -207,8 +207,9 @@ MENU_LABEL_INSERT = f"    c->x[0] = d3_menu_label_id((uint32_t)c->x[0]);  {MENU_
 # has no generated-C label because +0x36181C is not a basic-block leader.
 MENU_BUTTON_ENTRY = "void f_7000361780(Cpu *c) {"
 MENU_BUTTON_ID_LOAD = (
-    "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint64_t)(v); }\n"
+    "    { uint64_t ea = c->x[9] + (c->x[8] << 2); uint64_t v = LD32(ea); c->x[8] = (uint32_t)(v); }\n"
 )
+MENU_BUTTON_ADDRESS_TAG = "/* d3_gen_patch_276.py: instruction main+0x361818 */"
 MENU_BUTTON_DISPATCH = (
     "    (void)(subs32(c, (uint32_t)c->x[8], 0x1dull));\n"
     "    if (COND_HI(c)) { goto L_7000361970; }\n"
@@ -386,22 +387,24 @@ def _season_created_fallback_matches(body: str):
     return loads[0]
 
 
-VERIFIED_INSTRUCTION_SITES = {0x1BD140}
+VERIFIED_INSTRUCTION_SITES = {0x1BD140, 0x361818}
 SEASON_CREATED_ADDRESS_TAG = "/* d3_gen_patch_276.py: instruction main+0x1bd140 */"
 
 
 def render_verified_instruction(module_offset: int, function_offset: int, word: int, original_code: str):
-    """Select by verified guest PC, not an ambiguous load elsewhere in the chunk."""
-    if module_offset not in VERIFIED_INSTRUCTION_SITES:
-        return None
-    original = "    " + original_code + "\n"
-    if (function_offset != 0x1BD030 or word != 0xB9409115 or
-            not SEASON_CREATED_LOAD_RE.fullmatch(original)):
-        raise SystemExit(
-            f"d3_gen_patch_276: main+0x{module_offset:x}: verified instruction/function mismatch"
-        )
-    # Coverage is counted once by apply_text after checking the emitted wrapper.
-    return "    " + SEASON_CREATED_ADDRESS_TAG + "\n" + _season_created_fallback_patch(original)
+    """Select verified sites by guest PC before C chunk layout can vary."""
+    if module_offset == 0x1BD140:
+        original = "    " + original_code + "\n"
+        if (function_offset != 0x1BD030 or word != 0xB9409115 or
+                not SEASON_CREATED_LOAD_RE.fullmatch(original)):
+            raise SystemExit("d3_gen_patch_276: main+0x1bd140: verified instruction/function mismatch")
+        return "    " + SEASON_CREATED_ADDRESS_TAG + "\n" + _season_created_fallback_patch(original)
+    if module_offset == 0x361818:
+        original = "    " + original_code + "\n"
+        if function_offset != 0x361780 or word != 0xB8687928 or original != MENU_BUTTON_ID_LOAD:
+            raise SystemExit("d3_gen_patch_276: main+0x361818: verified menu-selector instruction/function mismatch")
+        return original + "    " + MENU_BUTTON_ADDRESS_TAG + "\n" + MENU_BUTTON_INSERT
+    return None
 
 
 def _season_created_fallback_patch(load: str) -> str:
@@ -966,6 +969,8 @@ def apply_text(fn: str, text: str) -> str:
         _menu_label_applied += 1
 
     if MENU_BUTTON_TAG in text:
+        if MENU_BUTTON_ADDRESS_TAG in text:
+            text = _ensure_declaration(fn, text, MENU_BUTTON_DECL, "menu button handler")
         _require_declaration(fn, text, MENU_BUTTON_DECL, "menu button handler")
         if text.count(MENU_BUTTON_TAG) != 1:
             raise SystemExit(f"d3_gen_patch_276: {fn}: menu button patch tag is duplicated")
@@ -975,16 +980,26 @@ def apply_text(fn: str, text: str) -> str:
             raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing the menu button patch")
         start, end = region
         body = text[start:end]
-        patched_selector = MENU_BUTTON_ID_LOAD + MENU_BUTTON_INSERT + MENU_BUTTON_DISPATCH
-        if text.count(MENU_BUTTON_ANCHOR) != 0:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched menu button handler retains its original selector anchor")
-        if (body.count(MENU_BUTTON_ENTRY) != 1 or body.count(patched_selector) != 1 or
-                text.count(patched_selector) != 1 or text.count(MENU_BUTTON_ID_LOAD) != 1 or
-                text.count(MENU_BUTTON_INSERT) != 1 or text.count(MENU_BUTTON_DISPATCH) != 1 or
-                body.count(MENU_BUTTON_TARGET) != 1 or text.count(MENU_BUTTON_TARGET) != 1 or
-                body.count(MENU_BUTTON_BOUNDS_TARGET) != 1 or text.count(MENU_BUTTON_BOUNDS_TARGET) != 1):
-            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched menu button layout is incomplete or ambiguous")
-        _menu_button_applied += 1
+        if MENU_BUTTON_ADDRESS_TAG in text:
+            if (text.count(MENU_BUTTON_ADDRESS_TAG) != 1 or
+                    body.count(MENU_BUTTON_ENTRY) != 1 or
+                    body.count(MENU_BUTTON_ID_LOAD + "    " + MENU_BUTTON_ADDRESS_TAG + "\n" + MENU_BUTTON_INSERT) != 1 or
+                    text.count(MENU_BUTTON_INSERT) != 1 or
+                    body.count(MENU_BUTTON_TARGET) != 1 or text.count(MENU_BUTTON_TARGET) != 1 or
+                    body.count(MENU_BUTTON_BOUNDS_TARGET) != 1 or text.count(MENU_BUTTON_BOUNDS_TARGET) != 1):
+                raise SystemExit(f"d3_gen_patch_276: {fn}: addressed menu selector patch is incomplete or ambiguous")
+            _menu_button_applied += 1
+        else:
+            patched_selector = MENU_BUTTON_ID_LOAD + MENU_BUTTON_INSERT + MENU_BUTTON_DISPATCH
+            if text.count(MENU_BUTTON_ANCHOR) != 0:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched menu button handler retains its original selector anchor")
+            if (body.count(MENU_BUTTON_ENTRY) != 1 or body.count(patched_selector) != 1 or
+                    text.count(patched_selector) != 1 or text.count(MENU_BUTTON_ID_LOAD) != 1 or
+                    text.count(MENU_BUTTON_INSERT) != 1 or text.count(MENU_BUTTON_DISPATCH) != 1 or
+                    body.count(MENU_BUTTON_TARGET) != 1 or text.count(MENU_BUTTON_TARGET) != 1 or
+                    body.count(MENU_BUTTON_BOUNDS_TARGET) != 1 or text.count(MENU_BUTTON_BOUNDS_TARGET) != 1):
+                raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched menu button layout is incomplete or ambiguous")
+            _menu_button_applied += 1
     elif MENU_BUTTON_ENTRY in text:
         if text.count(MENU_BUTTON_ENTRY) != 1:
             raise SystemExit(f"d3_gen_patch_276: {fn}: expected one 2.7.6 menu button handler entry")
