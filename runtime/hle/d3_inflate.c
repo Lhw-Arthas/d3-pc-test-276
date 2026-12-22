@@ -23,10 +23,15 @@
 // lenbits 112, distbits 116
 typedef struct { uint8_t op, bits; uint16_t val; } Code;
 enum { MODE_TYPE = 11, MODE_BAD = 27 };
-// the game's own messages for the two errors (its rodata, as the lifted code points at them)
-#define MSG_BAD_DIST 0x7000e18b6eull   // "invalid distance too far back" (strm->msg, as the lifted code sets it)
-#define MSG_BAD_DCODE 0x7000e32ee1ull  // "invalid distance code"
-#define MSG_BAD_LCODE 0x7000e73cbaull  // "invalid literal/length code"
+// Exact, unique NUL-terminated zlib error strings in the two registered main images.
+// Offsets are decompressed main-module-relative addresses (not NSO file offsets).
+#define MSG_BAD_DIST_277 0x7000e18b6eull  // "invalid distance too far back"
+#define MSG_BAD_DIST_276 0x7000e18bb2ull
+#define MSG_BAD_DCODE_277 0x7000e32ee1ull // "invalid distance code"
+#define MSG_BAD_DCODE_276 0x7000e32feeull
+#define MSG_BAD_LCODE_277 0x7000e73cbaull // "invalid literal/length code"
+#define MSG_BAD_LCODE_276 0x7000e73dbfull
+extern bool game_is_d3_276(void);
 
 #define U8(a) (*(uint8_t *)(uintptr_t)(a))
 #define U32(a) (*(uint32_t *)(uintptr_t)(a))
@@ -46,6 +51,9 @@ static void run(uint64_t strm, uint32_t start) {
     uint32_t bits = U32(st + 80);
     const Code *lcode = (const Code *)(uintptr_t)U64(st + 96), *dcode = (const Code *)(uintptr_t)U64(st + 104);
     uint32_t lmask = (1u << U32(st + 112)) - 1, dmask = (1u << U32(st + 116)) - 1;
+    uint64_t msg_bad_dist = game_is_d3_276() ? MSG_BAD_DIST_276 : MSG_BAD_DIST_277;
+    uint64_t msg_bad_dcode = game_is_d3_276() ? MSG_BAD_DCODE_276 : MSG_BAD_DCODE_277;
+    uint64_t msg_bad_lcode = game_is_d3_276() ? MSG_BAD_LCODE_276 : MSG_BAD_LCODE_277;
     uint64_t msg = 0;
     int mode = -1;
 #define NEED_BYTE() (hold += (uint64_t)*in++ << bits, bits += 8)
@@ -73,7 +81,7 @@ static void run(uint64_t strm, uint32_t start) {
                     bits -= d.bits;
                     op = d.op;
                     if (op & 16) break;
-                    if (op & 64) { msg = MSG_BAD_DCODE, mode = MODE_BAD; goto done; }
+                    if (op & 64) { msg = msg_bad_dcode, mode = MODE_BAD; goto done; }
                     d = dcode[d.val + (hold & ((1u << op) - 1))];
                 }
                 uint32_t dist = d.val;
@@ -85,7 +93,7 @@ static void run(uint64_t strm, uint32_t start) {
                 uint32_t have = (uint32_t)(out - beg);  // (bytes of this call's output before here)
                 if (dist > have) {  // reaches back into the window (the output of earlier calls)
                     uint32_t back = dist - have;
-                    if (back > whave) { msg = MSG_BAD_DIST, mode = MODE_BAD; goto done; }
+                    if (back > whave) { msg = msg_bad_dist, mode = MODE_BAD; goto done; }
                     const uint8_t *from;
                     if (wnext == 0) {  // the window ends at its end
                         from = window + wsize - back;
@@ -117,7 +125,7 @@ static void run(uint64_t strm, uint32_t start) {
             }
             if (op & 64) {
                 if (op & 32) mode = MODE_TYPE;  // end of block
-                else msg = MSG_BAD_LCODE, mode = MODE_BAD;
+                else msg = msg_bad_lcode, mode = MODE_BAD;
                 goto done;
             }
             h = lcode[h.val + (hold & ((1u << op) - 1))];  // second-level table

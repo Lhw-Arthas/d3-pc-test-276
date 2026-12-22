@@ -34,6 +34,8 @@
 
 #include "../hle.h"
 
+extern bool game_is_d3_276(void);
+
 #define BASE_PPM 10000u                // the clock's slowdown above 60 fps (1%)
 #define BOOST_PPM 200000u             // ... while making up for a late frame (20%)
 #define LATE_NS 8000000ull            // a frame this late for its slot: a display tick may be lost
@@ -191,7 +193,7 @@ uint32_t d3_actor_time(uint64_t cg, uint64_t mv, uint32_t orig) {
     uint32_t ticks = *(const uint32_t *)(uintptr_t)(cg + 0x54);
     float t = (float)ticks * (1.0f / 60.0f) - (float)(50 - rem) / 3000.0f;
     static int log = -1;
-    if (log < 0) log = getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) == 2;
+    if (log < 0) log = !game_is_d3_276() && getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) == 2;
     if (log) {
         static uint32_t last_ticks;
         if (ticks != last_ticks) { last_ticks = ticks; LOG("[d3a] ticks %u rem %d -> ratio %.2f\n", ticks, rem, rem / 50.0); }
@@ -329,7 +331,7 @@ uint32_t d3_frame_time(uint32_t game_t, uint32_t now, uint64_t game) {
                 atomic_fetch_add(&step_seq, 1);
             }
             static int every = -1;  // (ghost hunt) D3_CLOCK_LOG=2: this frame's time, the clock, the steps, the world's steps so far
-            if (every < 0) every = getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 2;
+            if (every < 0) every = !game_is_d3_276() && getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 2;
             if (every) {
                 extern uint64_t renderer_present_count(void);
                 const uint32_t *a = (const uint32_t *)(uintptr_t)g10;  // (the other timer there, the real-time one: same fields)
@@ -357,7 +359,7 @@ uint32_t d3_frame_time(uint32_t game_t, uint32_t now, uint64_t game) {
 // (ghost hunt) D3_CLOCK_LOG=4: who takes and gives back the world's lock (*(main+0x1154df8)), and when
 void d3_lock_seen(uint64_t m, int unlock, uint64_t lr) {
     static int log4 = -1;
-    if (log4 < 0) log4 = getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 4;
+    if (log4 < 0) log4 = !game_is_d3_276() && getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 4;
     if (!log4) return;
     // (unlock: 0 lock, 1 unlock - the world's lock; 'S' signal, 'W' wait, 'T' timed wait - the frame event at game+0xa40)
     if (unlock <= 1) { if (m != *(const uint64_t *)(uintptr_t)0x7001154df8ull) return; }
@@ -375,7 +377,7 @@ static _Atomic uint64_t steps;
 void d3_tick_mark(void) {
     atomic_fetch_add_explicit(&steps, 1, memory_order_relaxed);
     static int log3 = -1;  // (ghost hunt) D3_CLOCK_LOG=3: each step's time and thread
-    if (log3 < 0) log3 = getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 3;
+    if (log3 < 0) log3 = !game_is_d3_276() && getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 3;
     if (log3) {
         extern uint64_t plat_now_ns(void), kernel_current_thread_id(void);
         LOG("[d3t] %llu %llu\n", (unsigned long long)(plat_now_ns() / 1000), (unsigned long long)kernel_current_thread_id());
@@ -384,13 +386,14 @@ void d3_tick_mark(void) {
 
 static bool clock_log(void) {
     static int on = -1;
-    if (on < 0) on = getenv("D3_CLOCK_LOG") != NULL;
+    if (on < 0) on = !game_is_d3_276() && getenv("D3_CLOCK_LOG") != NULL;
     return on;
 }
 
 // Once per presented frame, after the pacer's wait. period_ns: the frame slot; lost_ns: how late this frame was for
 // its slot (0: on time).
 void d3_clock_frame(uint64_t now, uint64_t period_ns, uint64_t lost_ns) {
+    if (game_is_d3_276()) return;  // the 120 fps clock integration is only patched for 2.7.7.
     static int off = -1;
     if (off < 0) off = getenv("D3_CLOCK_SYNC") == NULL;  // (2026-11-17: not reliable yet - on only with D3_CLOCK_SYNC=1)
     if (clock_log()) {  // (ghost hunt) the game's own frame limit settings (its preferences at main+0x181b7c4: +0x74 on, +0x78 fps)
@@ -417,7 +420,7 @@ void d3_clock_frame(uint64_t now, uint64_t period_ns, uint64_t lost_ns) {
     }
     {   // (ghost hunt) D3_CLOCK_LOG=2: every frame - host time, the clock's lag, the game's steps so far, how late
         static int every = -1;
-        if (every < 0) every = getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 2;
+        if (every < 0) every = !game_is_d3_276() && getenv("D3_CLOCK_LOG") && atoi(getenv("D3_CLOCK_LOG")) >= 2;
         if (every) {
             extern uint64_t renderer_present_count(void);
             extern volatile uint64_t g_vsync_count, g_vsync_ns;  // (hle/vi.c: the display's 60 Hz tick)

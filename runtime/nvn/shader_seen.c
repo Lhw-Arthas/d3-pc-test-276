@@ -41,9 +41,11 @@ static uint64_t line_hash(const char *l, size_t n) {
 }
 
 static bool hs_add(HSet *s, uint64_t h) {  // false: already there
-    if (s->n * 2 >= s->cap) {
+    if (s->n >= s->cap / 2) {
+        if (s->cap > SIZE_MAX / 2) return false;
         size_t cap = s->cap ? s->cap * 2 : 4096;
         uint64_t *t = calloc(cap, sizeof *t);
+        if (!t) return false;
         for (size_t i = 0; i < s->cap; i++)
             if (s->t[i]) {
                 size_t j = s->t[i] & (cap - 1);
@@ -99,11 +101,13 @@ bool shader_seen_shipped(const char *line) {
 static char *read_all(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *d = n >= 0 ? calloc(1, (size_t)n + 1) : NULL;
-    if (d && n > 0 && fread(d, 1, (size_t)n, f) != (size_t)n) d[0] = 0;
+    if (n < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    size_t len = (size_t)n;
+    if (len == SIZE_MAX) { fclose(f); return NULL; }
+    char *d = calloc(1, len + 1);
+    if (d && len && (fread(d, 1, len, f) != len || ferror(f))) { free(d); d = NULL; }
     fclose(f);
     return d;
 }
@@ -115,6 +119,8 @@ static pthread_mutex_t f_lock = PTHREAD_MUTEX_INITIALIZER;   // the file, the kn
 static HSet q_seen;     // queued by this process
 static char **q_tab;
 static size_t q_n, q_cap;
+static char **q_retry;  // (failed disk writes retained for the next writer pass)
+static size_t q_retry_n;
 static bool writer_started;
 
 static HSet known;      // the shipped list and the file
@@ -135,39 +141,64 @@ static void known_load(void) {  // (f_lock held)
     free(d);
 }
 
-static void write_batch(void) {  // (f_lock held) everything queued -> the file
+static bool write_lines(char **tab, size_t n) {  // (f_lock held) retain the unwritten suffix for retry
+    known_load();
+    FILE *f = NULL;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t h = line_hash(tab[i], strlen(tab[i]));
+        if (file_n >= SEEN_MAX || hs_has(&known, h)) { free(tab[i]); tab[i] = NULL; continue; }
+        if (!f) {
+            struct stat sb;
+            mkdir("cache", 0755);
+            bool fresh = stat(SEEN_FILE, &sb) != 0 || sb.st_size == 0;
+            f = fopen(SEEN_FILE, "ab");
+            if (f && fresh && game_id && (fprintf(f, "# shader_seen game %016llx\n", (unsigned long long)game_id) < 0 || fflush(f) != 0)) {
+                fclose(f);
+                if (fresh) remove(SEEN_FILE);
+                f = NULL;
+            }
+        }
+        if (!f || fprintf(f, "%s\n", tab[i]) <= 0 || fflush(f) != 0) {
+            if (f) fclose(f);
+            memmove(tab, tab + i, (n - i) * sizeof *tab);
+            pthread_mutex_lock(&q_lock);
+            q_retry = tab;
+            q_retry_n = n - i;
+            pthread_cond_signal(&q_cond);
+            pthread_mutex_unlock(&q_lock);
+            return false;
+        }
+        hs_add(&known, h);
+        file_n++;
+        free(tab[i]);
+        tab[i] = NULL;
+        if (file_n == SEEN_MAX) LOG("[shader] seen list full (%d records)\n", SEEN_MAX);
+    }
+    if (f) fclose(f);
+    free(tab);
+    return true;
+}
+
+static void write_batch(void) {  // (f_lock held) retry old writes before taking newer queue entries
+    pthread_mutex_lock(&q_lock);
+    char **retry = q_retry;
+    size_t retry_n = q_retry_n;
+    q_retry = NULL, q_retry_n = 0;
+    pthread_mutex_unlock(&q_lock);
+    if (retry && !write_lines(retry, retry_n)) return;
     pthread_mutex_lock(&q_lock);
     char **tab = q_tab;
     size_t n = q_n;
     q_tab = NULL, q_n = q_cap = 0;
     pthread_mutex_unlock(&q_lock);
-    if (!n) return;
-    known_load();
-    FILE *f = NULL;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t h = line_hash(tab[i], strlen(tab[i]));
-        if (file_n < SEEN_MAX && !hs_has(&known, h)) {
-            if (!f) {
-                struct stat sb;
-                mkdir("cache", 0755);
-                bool fresh = stat(SEEN_FILE, &sb) != 0 || sb.st_size == 0;
-                f = fopen(SEEN_FILE, "ab");
-                if (f && fresh && game_id) fprintf(f, "# shader_seen game %016llx\n", (unsigned long long)game_id);
-            }
-            if (f && fprintf(f, "%s\n", tab[i]) > 0) { hs_add(&known, h); file_n++; }
-            if (file_n == SEEN_MAX) LOG("[shader] seen list full (%d records)\n", SEEN_MAX);
-        }
-        free(tab[i]);
-    }
-    free(tab);
-    if (f) fclose(f);
+    if (n) write_lines(tab, n);
 }
 
 static void *writer(void *arg) {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&q_lock);
-        while (!q_n) pthread_cond_wait(&q_cond, &q_lock);
+        while (!q_n && !q_retry) pthread_cond_wait(&q_cond, &q_lock);
         pthread_mutex_unlock(&q_lock);
         struct timespec ts = {1, 0};  // (gather a batch: new pipelines come in bursts)
         nanosleep(&ts, NULL);
@@ -189,17 +220,31 @@ void shader_seen_note(const ShaderRec *r) {
     char line[2048];
     shader_rec_format(r, line, sizeof line);
     pthread_mutex_lock(&q_lock);
-    if (hs_add(&q_seen, line_hash(line, strlen(line)))) {
-        if (q_n == q_cap) q_tab = realloc(q_tab, sizeof *q_tab * (q_cap = q_cap ? q_cap * 2 : 256));
-        q_tab[q_n++] = strdup(line);
-        if (!writer_started) {
-            writer_started = true;
-            pthread_t t;
-            if (pthread_create(&t, NULL, writer, NULL) == 0) pthread_detach(t);
-            atexit(at_exit);
-        }
-        pthread_cond_signal(&q_cond);
+    char *copy = strdup(line);
+    if (!copy) { pthread_mutex_unlock(&q_lock); return; }
+    if (q_n == q_cap) {
+        if (q_cap > SIZE_MAX / (2 * sizeof *q_tab)) { free(copy); pthread_mutex_unlock(&q_lock); return; }
+        size_t cap = q_cap ? q_cap * 2 : 256;
+        char **tab = realloc(q_tab, sizeof *q_tab * cap);
+        if (!tab) { free(copy); pthread_mutex_unlock(&q_lock); return; }
+        q_tab = tab, q_cap = cap;
     }
+    if (!hs_add(&q_seen, line_hash(line, strlen(line)))) {
+        free(copy);
+        pthread_mutex_unlock(&q_lock);
+        return;
+    }
+    q_tab[q_n++] = copy;
+    if (!writer_started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, writer, NULL) == 0) {
+            pthread_detach(t);
+            writer_started = true;
+        }
+        static bool exit_registered;
+        if (!exit_registered) { atexit(at_exit); exit_registered = true; }
+    }
+    pthread_cond_signal(&q_cond);
     pthread_mutex_unlock(&q_lock);
 }
 
@@ -221,16 +266,20 @@ void shader_seen_prep_done(uint64_t game, const char *keep) {
     game_id = game;
     if (keep) {  // another game: the records whose shaders it still has, under its id
         size_t n = strlen(keep);
-        char *d = malloc(n + 64);
-        int o = snprintf(d, 64, "# shader_seen game %016llx\n", (unsigned long long)game);
-        memcpy(d + o, keep, n);
-        shader_cache_write(SEEN_FILE, d, (size_t)o + n);
-        free(d);
-        if (known_loaded) {  // (written records now gone stay known: this run doesn't add them again)
-            HSet k = {0};
-            each_record(keep, add_line, &k);
-            file_n = k.n;
-            free(k.t);
+        char *d = n <= SIZE_MAX - 64 ? malloc(n + 64) : NULL;
+        if (d) {
+            int o = snprintf(d, 64, "# shader_seen game %016llx\n", (unsigned long long)game);
+            if (o > 0 && o < 64) {
+                memcpy(d + o, keep, n);
+                bool written = shader_cache_write(SEEN_FILE, d, (size_t)o + n);
+                if (written && known_loaded) {  // (written records now gone stay known: this run doesn't add them again)
+                    HSet k = {0};
+                    each_record(keep, add_line, &k);
+                    file_n = k.n;
+                    free(k.t);
+                }
+            }
+            free(d);
         }
     }
     pthread_mutex_unlock(&f_lock);

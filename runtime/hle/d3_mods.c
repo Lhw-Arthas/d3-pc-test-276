@@ -281,10 +281,15 @@ static void init(void) {
         g_loot = g_settings.d3_loot > 0 && g_settings.d3_loot < D3L_COUNT ? g_settings.d3_loot : 0;
         if (g_settings.d3_move >= 10 && g_settings.d3_move <= 1000) g_move = g_settings.d3_move / 100.0f;
         if (g_settings.d3_atk >= 10 && g_settings.d3_atk <= 1000) g_atk = g_settings.d3_atk / 100.0f;
-        if (g_settings.d3_xp > 1 && g_settings.d3_xp <= 10000) g_xp = g_settings.d3_xp;
+        if (g_settings.d3_xp > 1 && g_settings.d3_xp <= 10000) {
+            if (game_is_d3_276())
+                LOG("[d3mods] 2.7.6 XP multiplier hook is not validated; configured change was skipped\n");
+            else
+                g_xp = g_settings.d3_xp;
+        }
         if (g_settings.d3_gold > 1 && g_settings.d3_gold <= 10000) g_gold = g_settings.d3_gold;
         if (g_settings.d3_mats > 1 && g_settings.d3_mats <= 10000) g_mats = g_settings.d3_mats;
-        if (g_settings.d3_dmg > 1 && g_settings.d3_dmg <= 10000) g_dmg = g_settings.d3_dmg;
+        if (!game_is_d3_276() && g_settings.d3_dmg > 1 && g_settings.d3_dmg <= 10000) g_dmg = g_settings.d3_dmg;
         if (g_settings.d3_stash > 0 && g_settings.d3_stash <= D3_STASH_MAX) g_stash = g_settings.d3_stash;
         if (!(g_cheats & D3C_CHALLENGE)) g_cheats &= ~D3C_CRFARM;
         if (!g_season) g_cheats &= ~D3C_KEEPSEASON;
@@ -295,22 +300,33 @@ static void init(void) {
                 g_words[g_nwords].addr = MAIN + off, g_words[g_nwords].word = k_sites[i].word;
                 g_words[g_nwords++].gamble = k_sites[i].cheat == D3C_LEGCHANCE;
             }
-        for (int i = 0; i < NXSITES; i++)
-            if ((g_settings.d3_extras & k_xsites[i].bit) && (k_xsites[i].bit != D3X_SEASON_REBIRTH || g_season)) {
-                g_words[g_nwords].addr = MAIN + k_xsites[i].off, g_words[g_nwords].word = k_xsites[i].word;
-                g_words[g_nwords++].gamble = false;
-            }
-        if (g_settings.d3_extras) LOG("[d3mods] more switches: %#x\n", g_settings.d3_extras);
+        if (!game_is_d3_276())
+            for (int i = 0; i < NXSITES; i++)
+                if ((g_settings.d3_extras & k_xsites[i].bit) && (k_xsites[i].bit != D3X_SEASON_REBIRTH || g_season)) {
+                    g_words[g_nwords].addr = MAIN + k_xsites[i].off, g_words[g_nwords].word = k_xsites[i].word;
+                    g_words[g_nwords++].gamble = false;
+                }
+        if (g_settings.d3_extras) {
+            const char *note = "";
+            if (game_is_d3_276())
+                note = g_settings.d3_extras & D3X_PET_GLORY ?
+                       " (unvalidated sites skipped; pet-glory entry is mapped)" : " (unvalidated sites skipped)";
+            LOG("[d3mods] more switches: %#x%s\n", g_settings.d3_extras, note);
+        }
         if (game_is_d3_276() && g_cheats)
             LOG("[d3mods] 2.7.6 cheat hooks are incomplete; only individually verified runtime word sites are enabled\n");
-        if (g_settings.d3_wide) {  // Video > Aspect ratio Fill window (hle/widescreen.c): GFXNX64NVN::Init's size and aspect
+        if (game_is_d3_276() &&
+            (g_settings.d3_wide || d3_mods_item_level() || g_settings.d3_shadows || g_settings.d3_coopfx ||
+             (g_settings.d3_dmg > 1 && g_settings.d3_dmg <= 10000)))
+            LOG("[d3mods] 2.7.6 graphics/item-level/damage word sites are not validated; configured changes were skipped\n");
+        if (!game_is_d3_276() && g_settings.d3_wide) {  // Video > Aspect ratio Fill window (hle/widescreen.c): GFXNX64NVN::Init's size and aspect
             static const uint32_t wide_sites[] = {0xe7858, 0xe786c};
             for (int i = 0; i < 2; i++) {
                 g_words[g_nwords].addr = MAIN + wide_sites[i], g_words[g_nwords].word = 1;
                 g_words[g_nwords++].gamble = false;
             }
         }
-        if (d3_mods_item_level()) {  // Mods > Item Drop Level: LooteeInfo::InitializeFromACD (C variant) + the 61-63 rule off
+        if (!game_is_d3_276() && d3_mods_item_level()) {  // Mods > Item Drop Level: LooteeInfo::InitializeFromACD (C variant) + the 61-63 rule off
             static const uint32_t lv_sites[][2] = {{0x889bdc, 1}, {0x88d3d8, 0x14000003}, {0x895394, 0x14000005}};
             for (int i = 0; i < 3; i++) {
                 g_words[g_nwords].addr = MAIN + lv_sites[i][0], g_words[g_nwords].word = lv_sites[i][1];
@@ -318,7 +334,7 @@ static void init(void) {
             }
             LOG("[d3mods] item drop level %d\n", d3_mods_item_level());
         }
-        if (g_settings.d3_shadows) {  // Video > Sharper shadows (idea from NSD3Recomp): SubObjectGfxInit's shadow map
+        if (!game_is_d3_276() && g_settings.d3_shadows) {  // Video > Sharper shadows (idea from NSD3Recomp): SubObjectGfxInit's shadow map
             g_words[g_nwords].addr = MAIN + 0x158488, g_words[g_nwords].word = 0x52810014;  // 1024 -> 2048 (d3_gen_patch.py)
             g_words[g_nwords++].gamble = false;
             LOG("[d3mods] sharper shadows: 2048 shadow map\n");
@@ -326,17 +342,17 @@ static void init(void) {
         // Graphics heap +128 MB (sSigmaMemoryInit's persistent heap, 372 -> 500 MB): room for the 2048 shadow map, and
         // for the game's screen buffers at up to 3240x900 (Aspect ratio: Fill window; a 32:9 window failed to start
         // with error 0x1 in SubObjectGfxInit without it).
-        if (g_settings.d3_shadows || g_settings.d3_wide) {
+        if (!game_is_d3_276() && (g_settings.d3_shadows || g_settings.d3_wide)) {
             g_words[g_nwords].addr = MAIN + 0xa36c34, g_words[g_nwords].word = 0x52a3e813;  // (d3_gen_patch.py)
             g_words[g_nwords++].gamble = false;
             LOG("[d3mods] graphics heap 500 MB\n");
         }
-        if (g_settings.d3_coopfx) {  // Video > Full effects in co-op (idea from NSD3Recomp): low-FX mode always reads off
+        if (!game_is_d3_276() && g_settings.d3_coopfx) {  // Video > Full effects in co-op (idea from NSD3Recomp): low-FX mode always reads off
             g_words[g_nwords].addr = MAIN + 0x27be30, g_words[g_nwords].word = 0x52800000;  // (d3_gen_patch.py)
             g_words[g_nwords++].gamble = false;
             LOG("[d3mods] full effects in co-op\n");
         }
-        if (g_dmg != 1) {  // Damage Multiplier (GitHub #58): PowerAPI_DoPayload, the C variant at main+0x97f670
+        if (!game_is_d3_276() && g_dmg != 1) {  // Damage Multiplier (GitHub #58): PowerAPI_DoPayload, the C variant at main+0x97f670
             g_words[g_nwords].addr = MAIN + 0x97f670, g_words[g_nwords].word = 1;  // (d3_gen_patch.py)
             g_words[g_nwords++].gamble = false;
         }
@@ -385,7 +401,26 @@ uint32_t d3_mods_word(uint64_t addr) {
 // ---- hooks: a game function's entry asks d3_mods_fn first (tools/d3_gen_patch.py MOD_ENTRIES); a hook that wraps the
 // game's function runs it through call_orig, whose next entry is let through
 static __thread uint64_t t_pass;
-static void call_orig(Cpu *c, uint64_t fn) { t_pass = fn; guest_call(c, fn); }
+typedef struct { uint32_t offset_277, offset_276; } D3EntryCallPair;
+static const D3EntryCallPair k_276_entry_call_pairs[] = {
+    {0x4f9820, 0x4f9720}, {0x489280, 0x489210}, {0x503df0, 0x503cf0}, {0x5282b0, 0x5281b0},
+    {0x775cd0, 0x775bd0}, {0x7764e0, 0x7763e0}, {0x8db530, 0x8db430}, {0x8128a0, 0x8127a0},
+    {0x4b8530, 0x4b8430}, {0x96b4c0, 0x96b3c0}, {0x6a4b20, 0x6a4a20}, {0x6a5580, 0x6a5480},
+    {0x4ace00, 0x4acd00}, {0x4acd30, 0x4acc30}, {0x4acf80, 0x4ace80}, {0x4acb90, 0x4aca90},
+    {0x8a4740, 0x8a4640}, {0x7347a0, 0x7346a0}, {0x6cc700, 0x6cc600}, {0x47ffb0, 0x47ff40},
+    {0x88dee0, 0x88dde0},
+};
+static uint64_t call_orig_target(uint64_t fn) {
+    if (!game_is_d3_276()) return fn;
+    for (size_t i = 0; i < sizeof k_276_entry_call_pairs / sizeof *k_276_entry_call_pairs; i++)
+        if (fn == MAIN + k_276_entry_call_pairs[i].offset_277) return MAIN + k_276_entry_call_pairs[i].offset_276;
+    return fn;
+}
+static void call_orig(Cpu *c, uint64_t fn) {
+    fn = call_orig_target(fn);  // if a caller passed a normalized 2.7.7 entry, call the matching 2.7.6 body instead.
+    t_pass = fn;
+    guest_call(c, fn);
+}
 static float s_get(const Cpu *c, int r) { uint32_t u = (uint32_t)c->v[r]; float f; memcpy(&f, &u, 4); return f; }
 static void s_set(Cpu *c, int r, float f) { uint32_t u; memcpy(&u, &f, 4); c->v[r] = u; }
 static uint32_t gcall_fn(uint32_t fn) {
@@ -413,7 +448,18 @@ static uint32_t gcall_fn(uint32_t fn) {
     case 0x6a2180: return 0x6a2080;  // ItemCrafting_CanUnlockTransmog
     case 0x6a5580: return 0x6a5480;  // Transmog item compatibility
     case 0x46fb20: return 0x46fab0;  // ACD_AttributesGetInt (stash growth)
+    case 0x46fb80: return 0x46fb10;  // ACD_AttributesSetFloat (attack-speed multiplier)
+    case 0x47ffb0: return 0x47ff40;  // ACD_ModifyCurrencyAmount (gold/material multiplier)
+    case 0x7347a0: return 0x7346a0;  // PowerPayloadGetBonusMultipliers (pet Nephalem Glory)
+    case 0x9a3270: return 0x9a3170;  // PowerGetOwner
+    case 0x69f610: return 0x69f510;  // FastAttribGetValueFloat
+    case 0x46fb30: return 0x46fac0;  // ACD_AttributesGetFloat
+    case 0x4f48e0: return 0x4f47e0;  // ItemIsLegendary
+    case 0x50e910: return 0x50e810;  // ItemCanBeAlwaysAncient
+    case 0x504f90: return 0x504e90;  // ItemCanBeAncient
+    case 0x4c8df0: return 0x4c8cf0;  // GameIsSeasonal: d3hack-named 2.7.6 bool() helper, diagnostic only.
     case 0x4afb0: return 0x4afb0;  // SavePlayer (quit save; paired IDA function semantics)
+    case 0x70850: return 0x70850;  // StorageGetPublisherFile completion callback, same verified table-slot offset.
     case 0x520360: return 0x520260;  // PlayerGetByControllerIndex (quit save)
     case 0x72e090: return 0x72df90;  // OnlineServiceGetSeasonNum (Challenge Rift reward tags)
     default: return 0;  // 2.7.6 must not call an unverified 2.7.7 helper address.
@@ -425,6 +471,14 @@ static uint64_t gcall3(Cpu *c, uint32_t fn, uint64_t a0, uint64_t a1, uint64_t a
     if (!target) { c->x[0] = 0; return 0; }  // unmapped 2.7.6 helper: fail closed instead of calling the 2.7.7 address.
     guest_call(c, MAIN + target);
     return c->x[0];
+}
+
+static float gcallf(Cpu *c, uint32_t fn, uint64_t a0, uint64_t a1, uint64_t a2) {
+    uint32_t target = gcall_fn(fn);
+    if (!target) { s_set(c, 0, 0.0f); return 0.0f; }
+    c->x[0] = a0, c->x[1] = a1, c->x[2] = a2;
+    guest_call(c, MAIN + target);
+    return s_get(c, 0);
 }
 
 // (GitHub #64) Cheats > Temporary Pets Stay. ActorUpdateAttributes (main+0x871230) lets a summon whose
@@ -463,7 +517,7 @@ enum { F_MOVESPEED = 0x0c8000, F_ATKSPEED = 0x6cc700, F_INSLOT = 0x489280, F_ANC
        F_ACTORGET = 0x86e070, F_ACTORFLAG = 0x86f940, F_ATTRSETI = 0x46fc00, F_ATTRSETF = 0x46fb80,
        O_APPGLOBALS = 0x1905610, GOT_APPGLOBALS = 0x114a840,
        F_PUBFILE = 0x066b10, F_PUBFILE_DONE = 0x070850, F_CR_DATA = 0x185f70, F_CR_FAILED = 0x185aa0, F_CR_SAVE = 0x04edc0,
-       F_CR_GRANT = 0x7764e0, F_SEASON_NUM = 0x72e090, F_IS_SEASONAL = 0x4c8df0,
+       F_CR_GRANT = 0x7764e0, F_SEASON_NUM = 0x72e090, F_IS_SEASONAL = 0x4c8df0,  // seasonal-state diagnostic helper
        F_XP_ADD = 0x79ff40, F_CURRENCY = 0x47ffb0, F_CR_HANDLE = 0x775cd0, F_ATTRGETI = 0x46fb20, F_STACKQTY = 0x4852d0,
        F_DURABILITY = 0x503df0, F_DEATH_DURABILITY = 0x841ac0, F_IS_LEGENDARY = 0x4f48e0, F_ALWAYS_ANCIENT = 0x50e910,
        F_CAN_ANCIENT = 0x504f90, F_IDPROGRESS = 0x206340 };
@@ -548,6 +602,7 @@ static uint32_t amiibo_portal_find(Cpu *c, uint32_t acd_id, uint32_t sno, int *s
     return first;
 }
 static void amiibo_portal_give(Cpu *c, uint32_t acd_id) {
+    if (game_is_d3_276()) return;  // The SNO/inventory/item-creation helper set is not validated for 2.7.6.
     if (!g_settings.d3_amiibo || getenv("D3_NO_AMIIBO_GIFT")) return;
     uint32_t sno = (uint32_t)gcall3(c, F_SNO_OF, 1, MAIN + S_AMIIBO_PORTAL, 0);
     if (sno == 0xffffffffu || !sno) { LOG("[d3mods] amiibo Portal: no actor Amiibo_Portal_Device\n"); return; }
@@ -627,6 +682,7 @@ static void unlock_cosmetics_276(Cpu *c) {
 // (heroes, pets, followers). Heroes and their allies take the game's own damage.
 enum { F_ACD_PLAYER_TEAM = 0x477ed0, DP_DAMAGE = 0xdc };
 void d3_mods_damage(Cpu *c) {
+    if (game_is_d3_276()) return;  // Its 2.7.7-only stack layout / callsite is not patched for 2.7.6.
     if (g_dmg == 1 || !c->x[21]) return;
     Cpu saved = *c;
     uint32_t mine = (uint32_t)gcall3(c, F_ACD_PLAYER_TEAM, saved.x[21], 0, 0) & 1;
@@ -663,6 +719,7 @@ static void test_look_all(Cpu *c, const char *when) {
     }
 }
 static void test_look(Cpu *c) {
+    if (game_is_d3_276()) return;
     const char *e = getenv("D3_TEST_LOOK");
     if (!strcmp(e, "all")) { test_look_all(c, "world set up"); return; }
     int slot = atoi(e);
@@ -694,6 +751,7 @@ static void test_look(Cpu *c) {
 // saved item is loaded (main+0x50150c): such a look is dropped from the item at the next start (GitHub #59)
 enum { F_TMOG_CANUNLOCK = 0x6a2180 };
 static void tmog_scan(Cpu *c, uint64_t player) {
+    if (game_is_d3_276()) return;
     static uint64_t list[5];
     memset(list, 0, sizeof list);
     list[3] = gcall3(c, F_GBPOOL, 0, 0, 0);
@@ -862,7 +920,7 @@ static void text_log(uint64_t font, int32_t size, uint64_t served, uint64_t ours
 // A whole function answered here: returns 1 = handled (the game function returns at once with x0 / s0 as set).
 static bool retro_look(void) {  // (Mods > Comfort > Darkening of Tristram Look; D3_RETRO_LOOK=1 for tests)
     static int on = -1;
-    if (on < 0) on = getenv("D3_RETRO_LOOK") != NULL || (g_settings.d3_extras & D3X_RETRO_LOOK);
+    if (on < 0) on = !game_is_d3_276() && (getenv("D3_RETRO_LOOK") != NULL || (g_settings.d3_extras & D3X_RETRO_LOOK));
     return on;
 }
 int d3_mods_fn(Cpu *c, uint64_t addr) {
@@ -885,6 +943,10 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         else if (addr == MAIN + 0x4ace80) addr = MAIN + 0x4acf80;  // sRemoveUnlicensedTransmogCB
         else if (addr == MAIN + 0x4aca90) addr = MAIN + 0x4acb90;  // sDeleteUnlicensedCosmetic.
         else if (addr == MAIN + 0x8a4640) addr = MAIN + 0x8a4740;  // LuaWait, same Wait registration table slot.
+        else if (addr == MAIN + 0x7346a0) addr = MAIN + 0x7347a0;  // PowerPayloadGetBonusMultipliers, paired IDA semantics.
+        else if (addr == MAIN + 0x6cc600) addr = MAIN + 0x6cc700;  // AttackSpeed, d3hack named entry and exact map.
+        else if (addr == MAIN + 0x47ff40) addr = MAIN + 0x47ffb0;  // ACD_ModifyCurrencyAmount, d3hack named entry.
+        else if (addr == MAIN + 0x88dde0) addr = MAIN + 0x88dee0;  // LootRollForAncientLegendary, d3hack named entry.
     }
     if (t_pass == original_addr) { t_pass = 0; return 0; }  // (call_orig: the game's own function)
     init();
@@ -895,7 +957,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         extern int d3_mouse_ring(Cpu *c);  // slot picks it (hle/d3_mouse.c; then the game's own, arguments as they were)
         static int idtest = -1;  // (test, GitHub #61: D3_TEST_IDENTIFY=1 - with the inventory's wheel open, an identify
         if (idtest < 0) idtest = getenv("D3_TEST_IDENTIFY") != NULL;  // of 150 frames asked about every frame through
-        if (idtest == 1 && M64(GOT_APPGLOBALS) == MAIN + O_APPGLOBALS) {  // the game's function, as its views do)
+        if (!game_is_d3_276() && idtest == 1 && M64(GOT_APPGLOBALS) == MAIN + O_APPGLOBALS) {  // test-only 2.7.7 helper address is not mapped for 2.7.6
             static uint32_t end, f0;
             static uint64_t t0;
             static Cpu saved;
@@ -925,6 +987,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         c->x[0] = 1;
         return 1;
     case MAIN + F_IDPROGRESS: {  // UIInventory::Console::GetIdentifyingProgress(endTime, duration), 0..1
+        if (game_is_d3_276()) return 0;  // 2.7.6 has no verified entry hook for this 2.7.7 diagnostic/identify path.
         // (GitHub #61) The game counts identifying in frames: the inventory sets endTime = frame counter + 150 and its
         // views identify once this says 1 (the gem upgrade window too). 150 frames are 2.5 s at 60 fps, but 5 s at
         // 30 fps and 1.25 s at 120. Here the same 2.5 s (duration / 60 s) in real time at every frame rate: each
@@ -967,11 +1030,9 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
             return 0;
         uint32_t group = (uint32_t)c->x[0], power = (uint32_t)c->x[2];
         uint64_t skills = c->x[6];
-        call_orig(c, addr);
+        call_orig(c, original_addr);
         Cpu saved = *c;
-        c->x[0] = group, c->x[1] = K_NG_BONUS;
-        guest_call(c, MAIN + F_FASTGETF);
-        float own = s_get(c, 0);
+        float own = gcallf(c, F_FASTGETF, group, K_NG_BONUS, 0);
         static int diag = -1;
         if (diag < 0) diag = getenv("D3_LOG_PETS") != NULL;
         if (diag && diag < 60) {
@@ -991,9 +1052,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
             uint64_t pacd = sum != 0xffffffffu && sum != owner && (uint32_t)gcall3(c, F_ISPLAYER, sum, 0, 0)
                                 ? gcall3(c, F_ACDGET, sum, 0, 0) : 0;
             if (pacd) {
-                c->x[0] = pacd, c->x[1] = K_NG_BONUS;
-                guest_call(c, MAIN + F_ACDGETF);
-                float ng = s_get(c, 0);
+                float ng = gcallf(c, F_ACDGETF, pacd, K_NG_BONUS, 0);
                 if (ng > 1.0f) {
                     union { uint32_t u; float f; } v = {LD32(skills)};
                     v.f *= ng;
@@ -1024,7 +1083,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
     case MAIN + F_ATKSPEED: {  // d3hack AttackSpeed: PowerGetFormulaValueAtLevel(group, ACD *, SNO power, formula, size, level)
         if (g_atk == 1 || (uint32_t)c->x[2] != 0x50860) return 0;  // (the power whose formula is the attack speed)
         uint64_t acd = c->x[1];
-        call_orig(c, addr);
+        call_orig(c, original_addr);
         float r = s_get(c, 0);
         if (acd) { s_set(c, 0, 3.0f); gcall3(c, F_ATTRSETF, acd, A_APS_TOTAL, 0); }
         s_set(c, 0, r * g_atk);
@@ -1045,14 +1104,14 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         if (g_loot == D3L_NO_PRIMAL) {  // the game's own roll with its "no primal" flag. (GitHub #31) Its seasonal "first
             // solo greater rift 70 gives a primal" (main+0x88e1c8) ignores that flag: that one is kept ancient
             ST32(spec + LS_NO_PRIMAL, 1);
-            call_orig(c, addr);
+            call_orig(c, original_addr);
             if (LD32(spec + LS_ANCIENT_RANK) == 2) ST32(spec + LS_ANCIENT_RANK, 1);
             return 1;
         }
         if (g_loot == D3L_ANCIENT) {  // (GitHub #31) the game's own roll first: primals at its own chance (and the
             // season's greater rift 70 primal); every legendary it could make ancient is at least ancient
             ST32(spec + LS_NO_ANCIENT, 0);
-            call_orig(c, addr);
+            call_orig(c, original_addr);
         }
         // (GitHub #31) only items the game itself rolls for (main+0x88df18..0x88df6c): a legendary of item level 70 (or
         // crafted by a level 70) that can be ancient. The rank used to go on every item through here (main+0x88d290
@@ -1084,13 +1143,13 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
             }
             return 1;
         }
-        if (getenv("D3_TEST_RIFT_CLOSE")) g_test_thread = kernel_current_thread_id();  // (the server side: rift_close_test)
-        if (getenv("D3_TEST_TOUR")) g_tour_thread = kernel_current_thread_id();  // (the server side: tour_step)
+        if (!game_is_d3_276() && getenv("D3_TEST_RIFT_CLOSE")) g_test_thread = kernel_current_thread_id();  // 2.7.7-only diagnostic helpers.
+        if (!game_is_d3_276() && getenv("D3_TEST_TOUR")) g_tour_thread = kernel_current_thread_id();
         if (!(g_cheats & (D3C_GOD | D3C_DBGFLAGS | D3C_COSMETICS)) && !g_stash && !g_settings.d3_amiibo &&
-            !getenv("D3_TMOG_SCAN") && !getenv("D3_TEST_LOOK")) return 0;
+            (game_is_d3_276() || (!getenv("D3_TMOG_SCAN") && !getenv("D3_TEST_LOOK")))) return 0;
         call_orig(c, addr);
         if (gcall3(c, F_SRVLOCAL, 0, 0, 0) & 1 && !(gcall3(c, F_STARTUP, 0, 0, 0) & 1)) {
-            if (getenv("D3_TMOG_SCAN")) {
+            if (!game_is_d3_276() && getenv("D3_TMOG_SCAN")) {
                 static int scanned;
                 if (!scanned++) tmog_scan(c, gcall3(c, F_PLFIRST, 0, 0, 0));
             }
@@ -1112,7 +1171,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
                     if (g_settings.d3_amiibo) amiibo_portal_give(c, id);
                 }
             }
-            if (getenv("D3_TEST_LOOK")) test_look(c);
+            if (!game_is_d3_276() && getenv("D3_TEST_LOOK")) test_look(c);
             static int n;
             if (n++ < 4)
                 LOG("[d3mods] world set up:%s%s (%s game)\n", g_cheats & D3C_GOD ? " god mode" : "",
@@ -1162,6 +1221,8 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         c->x[0] = 1;
         return 1;
     case 0x7000487070ull: {  // ACDCanBeHighlighted(ACD *): Mods > No Red Outline On Monsters (idea from NSD3Recomp):
+        // This entry and its helper set are not registered in the 2.7.6 generator whitelist.
+        if (game_is_d3_276()) return 0;
         // no outline on what is hostile to the local player (ACDIsHostile 0x478960; the actor is still drawn)
         if (!(g_settings.d3_extras & D3X_NO_OUTLINE)) return 0;
         uint64_t acd = c->x[0];
@@ -1181,6 +1242,8 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
     case 0x70007ee280ull: {  // SPlayersUpdate() (server, about once a second): Mods > Permanent Nephalem Glory (idea from
         // NSD3Recomp, own code): each hero gets the glory buff, refreshed while it has it - as the game's glory globe
         // pickup does (GlobalSNOGet 0x634, BuffFindOnACD, PowerStartDataInit / PowerStartEx, BuffRefreshDuration)
+        // Not registered as a 2.7.6 entry and none of this case's buff helpers are mapped there.
+        if (game_is_d3_276()) return 0;
         if (!(g_settings.d3_extras & D3X_GLORY)) return 0;
         call_orig(c, addr);
         Cpu saved = *c;
@@ -1278,7 +1341,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         // weapons), 4 the off hand (shields, orbs, quivers...), 0x12 off-hand weapons. Transmog Any Hand Look (GitHub
         // #40): all three are one group. (Transmog Ethereal Items is the variant at main+0x6a4b38: label 0x2f.)
         static int scan_env = -1, early;
-        if (scan_env < 0) scan_env = getenv("D3_TMOG_SCAN") != NULL;
+        if (scan_env < 0) scan_env = !game_is_d3_276() && getenv("D3_TMOG_SCAN") != NULL;
         if (scan_env && !t_tmog_raw) {  // (test: the same scan at the first call, e.g. an item's load)
             if (!early++) {
                 LOG("[tmogscan] early scan (first group question, from %#llx)\n", (unsigned long long)c->x[30]);
@@ -1380,6 +1443,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
     case MAIN + F_CLOSING: case MAIN + F_WAIT:
         return rift_close(c, addr);
     case MAIN + F_XP_ADD: {  // (GitHub #22) ExperienceAdd(ACD *, uint64 amount, ?, BOOL first): what a hero earns, before the
+        if (game_is_d3_276()) return 0;  // The 2.7.6 ExperienceAdd entry and parameter layout are not verified.
         // level-ups it pays for. The game calls it with first = 1 for the experience itself (kills, quests, bounties; each
         // party member's share once) and again with 0 for the rested bonus it works out from that amount: only the first
         // is multiplied
@@ -1413,10 +1477,14 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         c->x[1] = (uint64_t)(v > INT64_MAX / 4 / mult ? INT64_MAX / 4 : v * mult);
         if (!log) return 0;
         uint64_t acd = c->x[0], m = c->x[1];  // (test log: what the hero has after the game's own function added it -
-        call_orig(c, addr);                   // main+0x502430(ACD *, currency type))
+        call_orig(c, original_addr);
         uint64_t ret = c->x[0];
-        LOG("[d3mods] %s %lld -> %lld (type %u, reason %u), the hero has %lld\n", type ? "material" : "gold picked up",
-            (long long)v, (long long)m, type, why, (long long)gcall3(c, 0x502430, acd, type, 0));
+        if (game_is_d3_276())
+            LOG("[d3mods] %s %lld -> %lld (type %u, reason %u), 2.7.6 balance query skipped\n",
+                type ? "material" : "gold picked up", (long long)v, (long long)m, type, why);
+        else
+            LOG("[d3mods] %s %lld -> %lld (type %u, reason %u), the hero has %lld\n", type ? "material" : "gold picked up",
+                (long long)v, (long long)m, type, why, (long long)gcall3(c, 0x502430, acd, type, 0));
         c->x[0] = ret;
         return 1;
     }
@@ -1467,7 +1535,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
             fp = next;
         }
         LOG("\n");
-        if (code == 0x82 && (c->x[30] - MAIN) == 0xa36f54) {  // (from the allocator main+0xa36e20: x21 is the heap it
+        if (code == 0x82 && !game_is_d3_276() && (c->x[30] - MAIN) == 0xa36f54) {  // (unverified 2.7.7 heap globals skipped on 2.7.6)
             // asked - GitHub #28; the default heap's words: +0x10 size, +0x18 used, +0x20 blocks)
             uint64_t heap = c->x[21], mgr = M64(0x1a50690), dflt = mgr ? LD64(mgr + 0x58) : 0;
             if (heap >= 0x7100000000ull && heap < 0x7300000000ull && !(heap & 7))
@@ -1483,7 +1551,7 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
                     (unsigned long long)(LD64(dflt + 0x10) >> 20), (unsigned long long)(LD64(dflt + 0x18) >> 20),
                     (unsigned long long)LD64(dflt + 0x20));
         }
-        if (code == 0x82) {  // (GitHub #29) the page arena the asset caches use (main+0xa39a00 class; +0x18 budget, +0x20
+        if (code == 0x82 && !game_is_d3_276()) {  // page-arena globals below are not mapped for 2.7.6.
             // asked, +0x28 mapped, +8 large blocks) and the address space its blocks need
             extern uint64_t kernel_alias_free(uint64_t *largest);
             uint64_t ar = M64(0x1a50660), big = 0, fr = kernel_alias_free(&big);
@@ -1894,7 +1962,11 @@ static void call_set(Cpu *c, uint64_t fn, uint32_t var, uint32_t v) {
     if (!addr) return;
     Cpu save = *c;
     c->x[0] = addr, c->x[1] = v, c->x[2] = 3;
-    if (game_is_d3_276()) fn = fn == F_BOOL_SET_277 ? F_BOOL_SET_276 : F_U32_SET_276;
+    if (game_is_d3_276()) {
+        if (fn == F_BOOL_SET_277) fn = F_BOOL_SET_276;
+        else if (fn == F_U32_SET_277) fn = F_U32_SET_276;
+        else { *c = save; return; }  // Never turn an unrecognized setter into the u32 setter on 2.7.6.
+    }
     guest_call(c, MAIN + fn);
     *c = save;
 }
@@ -1936,6 +2008,7 @@ static double lua_test_call(Cpu *c, uint32_t fn, int nargs, double arg, uint32_t
     return v;
 }
 static void rift_close_test(Cpu *c) {
+    if (game_is_d3_276()) return;
     static long at = -1;
     static const char *mode = "";
     if (at < 0) {
@@ -2449,6 +2522,7 @@ static int tour_worlds(Cpu *c, uint32_t acd, int *stops) {
 }
 
 static void tour_step(Cpu *c, uint64_t addr) {
+    if (game_is_d3_276()) return;
     extern uint64_t renderer_present_count(void);
     extern uint64_t SDL_GetTicks(void);
     static long start = -1;
@@ -2603,7 +2677,13 @@ static void d3_mem_watch(void) {
     // given, and calls +0x60 to free memory before giving up) and that default heap, as raw words, to see what grows
     static long heap_every = -1;
     static uint64_t heap_last;
-    if (heap_every < 0) heap_every = getenv("D3_HEAP_LOG") ? atol(getenv("D3_HEAP_LOG")) : 0;
+    if (heap_every < 0) {
+        heap_every = getenv("D3_HEAP_LOG") ? atol(getenv("D3_HEAP_LOG")) : 0;
+        if (game_is_d3_276() && heap_every > 0) {
+            LOG("[heap] D3_HEAP_LOG skipped: heap-manager globals are not validated for 2.7.6\n");
+            heap_every = 0;
+        }
+    }
     if (heap_every > 0 && now - heap_last >= (uint64_t)heap_every * 1000) {
         heap_last = now;
         uint64_t mgr = M64(0x1a50690);
@@ -2671,6 +2751,11 @@ static void d3_mem_watch(void) {
 // and main+0x1150b48 (Loot Goblin): kept at 0 while the cheat is on, so the time since the last use is always enough
 static void amiibo_cooldown(void) {
     static bool logged;
+    if (game_is_d3_276()) {
+        static bool warned;
+        if (!warned) { LOG("[d3mods] amiibo cooldown skipped: its 2.7.6 XVar pointers are not validated\\n"); warned = true; }
+        return;
+    }
     for (int i = 0; i < 2; i++) {
         uint64_t p = M64(0x1150b40 + 8 * i);
         if (p < MAIN || p >= MAIN + 0x2000000 || (p & 3)) continue;
@@ -2714,7 +2799,7 @@ static void quit_save_pump(Cpu *c) {
     if (atomic_load(&g_quit_save) != 1) return;
     static Cpu saved;
     saved = *c;
-    if (getenv("D3_TEST_LOOK") && !strcmp(getenv("D3_TEST_LOOK"), "all")) {  // (GitHub #59 test: what gets saved)
+    if (!game_is_d3_276() && getenv("D3_TEST_LOOK") && !strcmp(getenv("D3_TEST_LOOK"), "all")) {  // (GitHub #59 test: what gets saved)
         test_look_all(c, "before the quit save");
         *c = saved;
     }
@@ -2774,7 +2859,7 @@ static void autosave_pump(Cpu *c) {
     saved = *c;
     unsigned jobs0 = g_save_jobs, players = 0;
     for (uint32_t i = 0; i < 4; i++)
-        if (gcall3(c, F_PLAYER_BY_INDEX, i, 0, 0)) { players++; gcall3(c, F_SAVE_PLAYER, i, SAVE_AUTO, 0); }
+        if (gcall3(c, player_by_index_fn(), i, 0, 0)) { players++; gcall3(c, F_SAVE_PLAYER, i, SAVE_AUTO, 0); }
     *c = saved;
     if (players) LOG("[save] autosave: %u save%s queued (%llu ms)\n", g_save_jobs - jobs0, g_save_jobs - jobs0 == 1 ? "" : "s",
                      (unsigned long long)(SDL_GetTicks() - now));
@@ -2820,6 +2905,14 @@ static uint8_t *zd_data(uint32_t sno) {
     return d && *(const volatile uint32_t *)d == sno ? d : NULL;
 }
 static void zoom_pump(void) {
+    if (game_is_d3_276()) {
+        static bool warned;
+        if (g_settings.d3_zoom != 100 && !warned) {
+            LOG("[d3zoom] Camera zoom-out skipped: observer/SNO globals are not validated for 2.7.6\n");
+            warned = true;
+        }
+        return;
+    }
     static int state;  // 0 not checked, 1 ok, -1 not this build
     static unsigned polls;
     static int applied = 100;
@@ -2874,6 +2967,11 @@ static void zoom_pump(void) {
 // replaced. XVarInt32 has no Set in this build (inlined), and its Get (main+0xa27240) is a plain load of +0xb0.
 enum { V_ANNIV_STATUS = 0x1a1c9f0, GOT_ANNIV_STATUS = 0x1159058 };
 static void tristram_pump(void) {
+    if (game_is_d3_276()) {
+        static bool warned;
+        if (!warned) { LOG("[d3mods] Darkening of Tristram switch skipped: 2.7.6 XVar is not validated\n"); warned = true; }
+        return;
+    }
     static int state;  // 0 not found yet, 1 ok, -1 refused
     static unsigned polls;
     if (state < 0) return;

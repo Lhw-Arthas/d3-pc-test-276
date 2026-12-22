@@ -7,6 +7,7 @@
 
 #include "gamelib.h"
 #include "hle.h"
+#include "game_addresses.h"
 
 typedef struct { const uint64_t *addrs; const GuestFn *fns; uint64_t count, lo, hi; } FnTable;
 static FnTable tables[2];
@@ -231,6 +232,7 @@ static int sj_log = -1;
 // the end of the Jar of Souls event (GitHub #25). The log says which function it replaced, and the catch line follows.
 __thread int d3_lua_error_test;
 static void sj_error_test(Cpu *c) {
+    if (game_is_d3_276()) return;  // The test rewrites the guest frame to an unvalidated 2.7.7 Wait target.
     static long at = -1;
     static uint64_t want;
     if (at < 0) {

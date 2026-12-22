@@ -379,6 +379,7 @@ static void unpack_aoc_data(const wchar_t *up) {
         CreateDirectoryW(L"extracted\\.setup\\home", NULL);
         CreateDirectoryW(L"extracted\\.setup\\home\\.switch", NULL);
         CreateDirectoryW(dir, NULL);
+        DeleteFileW(tmp);  // A prior interrupted or failed extraction is never a completion signal.
         if (!CopyFileW(keys, L"extracted\\.setup\\home\\.switch\\prod.keys", FALSE)) continue;
         FILE *tk = _wfopen(L"extracted\\.setup\\home\\.switch\\title.keys", L"w");
         if (tk) {
@@ -396,7 +397,7 @@ static void unpack_aoc_data(const wchar_t *up) {
         DeleteFileW(L"extracted\\.setup\\home\\.switch\\prod.keys");  // (our copies for hactool: not kept)
         DeleteFileW(L"extracted\\.setup\\home\\.switch\\title.keys");
         WIN32_FILE_ATTRIBUTE_DATA a;
-        bool ok = GetFileAttributesExW(tmp, GetFileExInfoStandard, &a) && (a.nFileSizeHigh || a.nFileSizeLow > 0x50);
+        bool ok = rc == 0 && GetFileAttributesExW(tmp, GetFileExInfoStandard, &a) && (a.nFileSizeHigh || a.nFileSizeLow > 0x50);
         if (ok) ok = MoveFileExW(tmp, img, MOVEFILE_REPLACE_EXISTING);
         LOG("[d3setup] add-on %016llx: its data %s (hactool exit %d)\n", (unsigned long long)n->tid,
             ok ? "unpacked into dlc\\" : "could NOT be unpacked", rc);
@@ -507,11 +508,13 @@ int d3_setup_main(void) {
         prog(0);
         Nsp *u = NULL;
         D3MainVersion update_version = D3_MAIN_UNSUPPORTED;
-        // Prefer 2.7.7 whenever the player has both updates: 2.7.6 setup is for migration testing, while
-        // game_version_select() still deliberately refuses to launch its runtime.
+        // Prefer 2.7.7 whenever the player has both updates: 2.7.6 can launch for migration diagnostics, but its
+        // incomplete D3 runtime/HLE mappings emit a warning and do not amount to full support.
         for (int pass = 0; pass < 2 && !u; pass++) {
             D3MainVersion wanted = pass == 0 ? D3_MAIN_277 : D3_MAIN_276;
             for (int i = 0; i < nupd && !u; i++) {
+                if (!rt_remove_game_file("extracted", "exefs"))
+                    return fail("Stale extracted game files could not be cleared safely. Check data\\extracted\\exefs, then start again.");
                 wchar_t cmd[MAX_PATH * 8];
                 _snwprintf(cmd, MAX_PATH * 8, L"\"%ls\" --ncaoffset=%llu --basenca=\"%ls\" --basencaoffset=%llu --exefsdir=extracted\\exefs \"%ls\"",
                            hac, (unsigned long long)upd[i]->prog_off, base->path, (unsigned long long)base->prog_off, upd[i]->path);

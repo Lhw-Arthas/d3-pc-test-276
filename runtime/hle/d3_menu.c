@@ -117,6 +117,11 @@ void d3_ui_sound_queue(uint32_t snd) { atomic_store(&g_snd_pending, snd); }
 void d3_ui_sound_run(Cpu *c) {
     uint32_t snd = atomic_exchange(&g_snd_pending, 0);
     if (!snd) return;
+    if (game_is_d3_276()) {
+        static int warned;
+        if (!warned++) LOG("[uisound] custom-menu sounds skipped: the 2.7.6 sound-context pointer is not validated\n");
+        return;
+    }
     static Cpu save;  // (the game's own registers, as they were: this runs inside its controller poll)
     save = *c;
     c->x[0] = snd;

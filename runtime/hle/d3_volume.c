@@ -84,7 +84,7 @@ static uint64_t d3_channelcontrol_setvolume(void) {
 
 static bool music_group_on(void) {
     static int on = -1;
-    if (on < 0) on = game_is_d3() && getenv("D3_MUSIC_GROUP_OFF") == NULL;
+    if (on < 0) on = game_is_d3() && !game_is_d3_276() && getenv("D3_MUSIC_GROUP_OFF") == NULL;
     return on;
 }
 static float s0_get(Cpu *c) { uint32_t b = (uint32_t)c->v[0]; float f; memcpy(&f, &b, 4); return f; }

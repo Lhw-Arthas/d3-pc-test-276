@@ -1,26 +1,62 @@
 """NSO loader: decompress segments, build the memory image, parse MOD0/dynamic info."""
 import struct
 import sys
-import lz4.block
 
 DT_NULL, DT_NEEDED, DT_PLTRELSZ, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_RELASZ = 0, 1, 2, 4, 5, 6, 7, 8
 DT_STRSZ, DT_JMPREL, DT_RELACOUNT = 10, 23, 0x6FFFFFF9
 R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE = 257, 1025, 1026, 1027
 
+NSO_BUILD_ID_OFFSET = 0x40
+NSO_BUILD_ID_BYTES = 20  # The runtime identifies game versions from the first 20 bytes of this 32-byte field.
+NSO_FLAG_ZBIC_COMPRESSION = 1 << 7  # Newer NSOs use Zstandard-based ZBIC, not a regular LZ4 block.
+
+
+def read_build_id(raw):
+    """Read the 20-byte NSO build ID without stripping valid trailing zero bytes."""
+    end = NSO_BUILD_ID_OFFSET + NSO_BUILD_ID_BYTES
+    if len(raw) < end:
+        raise ValueError(f"truncated NSO build ID: need 0x{end:x} bytes, got 0x{len(raw):x}")
+    return raw[NSO_BUILD_ID_OFFSET:end].hex()
+
 
 class Nso:
     def __init__(self, path):
-        raw = open(path, 'rb').read()
-        assert raw[:4] == b'NSO0', path
+        with open(path, 'rb') as f:
+            raw = f.read()
+        if len(raw) < 0x100:
+            raise ValueError(f"{path}: truncated NSO header (got 0x{len(raw):x} bytes, need 0x100)")
+        if raw[:4] != b'NSO0':
+            raise ValueError(f"{path}: invalid NSO magic {raw[:4]!r}")
         flags = struct.unpack_from('<I', raw, 0xC)[0]
-        self.build_id = raw[0x40:0x60].rstrip(b'\0').hex()
+        self.build_id = read_build_id(raw)
         segs = []
         for i in range(3):
             file_off, mem_off, dec_size = struct.unpack_from('<III', raw, 0x10 + i * 0x10)
-            comp_size = struct.unpack_from('<I', raw, 0x60 + i * 4)[0]
-            data = raw[file_off:file_off + comp_size]
-            if flags & (1 << i):
+            stored_size = struct.unpack_from('<I', raw, 0x60 + i * 4)[0]
+            compressed = bool(flags & (1 << i))
+            file_size = stored_size if compressed else dec_size
+            end = file_off + file_size
+            if file_off > len(raw) or end > len(raw):
+                name = ('text', 'rodata', 'data')[i]
+                raise ValueError(
+                    f"{path}: {name} segment out of file bounds "
+                    f"(file_off=0x{file_off:x}, stored_size=0x{file_size:x}, file_size=0x{len(raw):x})"
+                )
+            data = raw[file_off:end]
+            if compressed:
+                if flags & NSO_FLAG_ZBIC_COMPRESSION:
+                    raise ValueError(
+                        f"{path}: NSO uses ZBIC/Zstandard compression (flag 0x80); "
+                        "tools/nso.py supports standard LZ4-compressed NSO segments only"
+                    )
+                import lz4.block
                 data = lz4.block.decompress(data, uncompressed_size=dec_size)
+            if len(data) != dec_size:
+                name = ('text', 'rodata', 'data')[i]
+                raise ValueError(
+                    f"{path}: decompressed {name} segment size mismatch "
+                    f"(got 0x{len(data):x}, expected 0x{dec_size:x})"
+                )
             segs.append((mem_off, data))
         self.bss_size = struct.unpack_from('<I', raw, 0x3C)[0]
         self.text = (segs[0][0], len(segs[0][1]))

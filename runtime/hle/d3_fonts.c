@@ -93,7 +93,7 @@ static void on_loadfont(Cpu *c) {
 }
 
 void d3_fonts_init(void) {
-    if (!game_is_d3()) return;
+    if (!game_is_d3() || game_is_d3_276()) return;
     hle_override(SDK_DECODE, on_decode, "d3 font decode");
     hle_override(SDK_LOADFONT, on_loadfont, "d3 font load");
 }

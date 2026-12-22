@@ -119,6 +119,12 @@ static volatile int s_still;    // right button held: no walking from the stick
 int d3_mouse_hold_still(uint64_t player) { return s_still && player && player == s_p1; }
 
 static bool hero_screen(Cpu *c, float out[2]) {
+    if (game_is_d3_276()) {
+        static bool warned;
+        if (!warned) { LOG("[mouse] pointer steering skipped: 2.7.6 Player/ACD position offsets are not validated\\n"); warned = true; }
+        s_p1 = 0;
+        return false;
+    }
     uint64_t pl = gcall(c, F_PLAYER_BY_PAD, 0, 0, 0);
     if (!guest_ptr(pl)) { s_p1 = 0; return false; }
     s_p1 = pl;
@@ -191,6 +197,7 @@ static bool win_rect(Cpu *c, uint64_t uiid_addr, float r[4]) {
     return rect_ok(r);
 }
 int d3_mouse_ring(Cpu *c) {
+    if (game_is_d3_276()) return 0;  // 2.7.6 has no verified RingWrapper::UpdateInput entry hook or ring-layout mapping.
     if (g_settings.d3_mouse < 1 || (uint32_t)c->x[1] != 0) return 0;  // (player 1's ring only)
     uint64_t ring = c->x[0];
     if (!guest_ptr(ring) || !LD32(ring + RING_ENABLED) || !(*(volatile uint8_t *)(uintptr_t)(ring + RING_SOURCES) & 1))

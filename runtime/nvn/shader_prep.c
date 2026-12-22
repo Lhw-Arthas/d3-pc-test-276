@@ -19,12 +19,14 @@ uint64_t shader_code_hash(const uint8_t *code, size_t n) {  // FNV-1a, 64-bit
 }
 
 uint64_t shader_stage_hash(const struct NvnShaderStage *s) {
-    if (!s->code_addr || !s->const_offset) return 0;
+    if (!s || !s->code_addr || !s->const_offset || s->const_size > UINT32_MAX - s->const_offset) return 0;
     return shader_code_hash((const uint8_t *)(uintptr_t)s->code_addr, (size_t)s->const_offset + s->const_size);
 }
 
 // ------------------------------------------------------------------ stale-program detector (shader_prep.h)
-static uint32_t fp_len(const struct NvnShaderStage *s) { return s->const_offset ? s->const_offset + s->const_size : 0; }
+static uint32_t fp_len(const struct NvnShaderStage *s) {
+    return s && s->const_offset && s->const_size <= UINT32_MAX - s->const_offset ? s->const_offset + s->const_size : 0;
+}
 
 static void fp_sample(const struct NvnShaderStage *s, uint32_t len, uint32_t w[4]) {
     const uint32_t *code = (const uint32_t *)(uintptr_t)s->code_addr;
@@ -187,6 +189,7 @@ static bool seen_add(uint64_t h) {  // false: already there
     if (rec_n * 2 >= rec_cap) {
         size_t cap = rec_cap ? rec_cap * 2 : 4096;
         uint64_t *t = calloc(cap, sizeof *t);
+        if (!t) return false;
         for (size_t i = 0; i < rec_cap; i++)
             if (rec_seen[i]) {
                 size_t j = rec_seen[i] & (cap - 1);
@@ -254,6 +257,7 @@ void shader_first_visit(const char *what, uint64_t a, uint64_t b, uint64_t id) {
     if (cnt * 2 >= cap) {
         size_t nc = cap ? cap * 2 : 1024;
         uint64_t *t = calloc(nc, sizeof *t);
+        if (!t) { pthread_mutex_unlock(&lock); return; }
         for (size_t i = 0; i < cap; i++)
             if (seen[i]) {
                 size_t j = seen[i] & (nc - 1);
@@ -284,11 +288,20 @@ typedef struct { char *path; uint8_t *mem; } IdxSrc;  // a game file, or (the ma
 static IdxSrc *idx_files;
 static int idx_nfiles;
 
+static bool idx_src_reserve(void) {
+    IdxSrc *files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
+    if (!files) return false;
+    idx_files = files;
+    return true;
+}
+
 static void idx_add(uint64_t h, uint32_t file, uint32_t off, uint32_t size, uint32_t coff, uint32_t csize) {
     if (!h) return;
-    if (idx_n * 2 >= idx_cap) {
+    if (idx_n >= idx_cap / 2) {
+        if (idx_cap > SIZE_MAX / 2) return;
         size_t cap = idx_cap ? idx_cap * 2 : 16384;
         IdxEnt *t = calloc(cap, sizeof *t);
+        if (!t) return;
         for (size_t i = 0; i < idx_cap; i++)
             if (idx_tab[i].hash) {
                 size_t j = idx_tab[i].hash & (cap - 1);
@@ -323,9 +336,11 @@ static size_t off_cap, off_n;
 static void off_reset(void) { if (off_tab) memset(off_tab, 0, off_cap * sizeof *off_tab); off_n = 0; }
 static bool off_add(uint64_t o) {  // false: seen
     o++;  // (0 = empty)
-    if (off_n * 2 >= off_cap) {
+    if (off_n >= off_cap / 2) {
+        if (off_cap > SIZE_MAX / 2) return false;
         size_t cap = off_cap ? off_cap * 2 : 4096;
         uint64_t *t = calloc(cap, sizeof *t);
+        if (!t) return false;
         for (size_t i = 0; i < off_cap; i++)
             if (off_tab[i]) {
                 size_t j = (off_tab[i] * 0x9E3779B97F4A7C15ull >> 20) & (cap - 1);
@@ -358,13 +373,13 @@ static void idx_bnsh(const uint8_t *d, size_t n, size_t b, uint32_t file) {
     if (pvar >= fsz || nvar > (fsz - pvar) / 0x40) return;
     for (uint32_t v = 0; v < nvar; v++) {
         uint64_t pbin = rd64(d, b + pvar + (uint64_t)v * 0x40 + 0x10);  // variation: binary program
-        if (!pbin || pbin + 0x38 > fsz) continue;
+        if (!pbin || pbin > fsz || fsz - pbin < 0x38) continue;
         for (int s = 0; s < 6; s++) {                                     // program: stage codes +8 (VS..CS)
             uint64_t pc = rd64(d, b + pbin + 8 + 8 * (uint64_t)s);
-            if (!pc || pc + 0x20 > fsz) continue;
+            if (!pc || pc > fsz || fsz - pc < 0x20) continue;
             uint64_t pctl = rd64(d, b + pc + 8), pcode = rd64(d, b + pc + 0x10);
             uint32_t csz = rd32(d, b + pc + 0x18);
-            if (pctl + 0x750 > fsz || pcode >= fsz || csz > fsz - pcode) continue;
+            if (pctl > fsz || fsz - pctl < 0x750 || pcode >= fsz || csz > fsz - pcode) continue;
             uint32_t coff = rd32(d, b + pctl + 0x700), cs = rd32(d, b + pctl + 0x6FC);
             if (!coff || coff > csz || cs > csz - coff) continue;
             uint32_t len = coff + cs;
@@ -377,20 +392,25 @@ static void idx_bnsh(const uint8_t *d, size_t n, size_t b, uint32_t file) {
 static void idx_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
     long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *d = n > 0 && n < 0x7FFFFFFF ? malloc((size_t)n) : NULL;
-    if (d && fread(d, 1, (size_t)n, f) == (size_t)n) {
-        uint32_t file = (uint32_t)idx_nfiles;
-        bool any = false;
-        off_reset();
-        for (size_t i = 0; i + 8 <= (size_t)n; i += 8)  // (containers are aligned)
-            if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, (size_t)n, i, file); }
-        if (any) {
-            idx_files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
-            idx_files[idx_nfiles++] = (IdxSrc){strdup(path), NULL};
+    if (n <= 0 || n >= 0x7FFFFFFF || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return; }
+    size_t len = (size_t)n;
+    uint8_t *d = malloc(len);
+    if (d && fread(d, 1, len, f) == len && !ferror(f)) {
+        char *stored_path = strdup(path);
+        if (stored_path && idx_src_reserve()) {
+            uint32_t file = (uint32_t)idx_nfiles;
+            bool any = false;
+            off_reset();
+            for (size_t i = 0; i + 8 <= len; i += 8)  // (containers are aligned)
+                if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, len, i, file); }
+            if (any) {
+                idx_files[idx_nfiles++] = (IdxSrc){stored_path, NULL};
+                stored_path = NULL;
+            }
         }
+        free(stored_path);
     }
     free(d);
     fclose(f);
@@ -402,27 +422,32 @@ size_t rt_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t
 static void idx_nso(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
     long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *raw = n > 0x100 && n < 0x7FFFFFFF ? malloc((size_t)n) : NULL;
-    if (raw && fread(raw, 1, (size_t)n, f) == (size_t)n && !memcmp(raw, "NSO0", 4)) {
+    if (n <= 0x100 || n >= 0x7FFFFFFF || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return; }
+    size_t len = (size_t)n;
+    uint8_t *raw = malloc(len);
+    if (raw && fread(raw, 1, len, f) == len && !ferror(f) && !memcmp(raw, "NSO0", 4)) {
         uint32_t flags = rd32(raw, 0xC);
         for (int sg = 1; sg < 3; sg++) {  // header: segment {file offset, memory offset, size} at 0x10 + 16 * i,
             uint32_t foff = rd32(raw, 0x10 + 16 * sg), size = rd32(raw, 0x18 + 16 * sg), csize = rd32(raw, 0x60 + 4 * sg);
+            bool compressed = (flags & (1u << sg)) != 0;
+            uint64_t file_size = compressed ? csize : size;
             uint8_t *seg = size && size < (256u << 20) ? malloc(size) : NULL;  // file sizes at 0x60 + 4 * i
-            bool ok = seg && (uint64_t)foff + csize <= (uint64_t)n;
-            if (ok && (flags & (1u << sg))) ok = rt_lz4_decompress(raw + foff, csize, seg, size) == size;
-            else if (ok) ok = csize >= size, memcpy(seg, raw + foff, ok ? size : 0);
+            bool ok = seg && foff <= (uint64_t)n && file_size <= (uint64_t)n - foff;
+            if (ok && compressed) ok = rt_lz4_decompress(raw + foff, csize, seg, size) == size;
+            else if (ok) memcpy(seg, raw + foff, size);
+            if (ok && !idx_src_reserve()) ok = false;
             bool any = false;
             uint32_t file = (uint32_t)idx_nfiles;
             off_reset();
             for (size_t i = 0; ok && i + 8 <= size; i += 8)
                 if (!memcmp(seg + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(seg, size, i, file); }
             if (any) {
-                idx_files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
                 idx_files[idx_nfiles++] = (IdxSrc){NULL, seg};
-            } else free(seg);
+                seg = NULL;
+            }
+            free(seg);
         }
     }
     free(raw);
@@ -450,12 +475,14 @@ static void idx_dir(const char *dir, int depth) {
 
 // The shader's code (+ its constants), read from the game files; NULL: not there
 static uint8_t *blob_read(const IdxEnt *e, ShaderBlob *b, FILE **files) {
+    if (!e || !b || !files || e->file >= (uint32_t)idx_nfiles) return NULL;
     uint8_t *d = calloc(1, (size_t)e->size + 0x100);  // (zero padding past the constants)
+    if (!d) return NULL;
     if (idx_files[e->file].mem) memcpy(d, idx_files[e->file].mem + e->off, e->size);
     else {
         FILE **f = &files[e->file];
-        if (!*f && !(*f = fopen(idx_files[e->file].path, "rb"))) { free(d); return NULL; }
-        if (fseek(*f, (long)e->off, SEEK_SET) || fread(d, 1, e->size, *f) != e->size) { free(d); return NULL; }
+        if (!idx_files[e->file].path || (!*f && !(*f = fopen(idx_files[e->file].path, "rb")))) { free(d); return NULL; }
+        if (fseek(*f, (long)e->off, SEEK_SET) || fread(d, 1, e->size, *f) != e->size || ferror(*f)) { free(d); return NULL; }
     }
     *b = (ShaderBlob){d, e->size, NULL, e->const_offset, e->const_size};
     return d;
@@ -483,6 +510,7 @@ static bool code_add(uint64_t h) {  // false: already there (code_lock held)
     if (code_n * 2 >= code_cap) {
         size_t cap = code_cap ? code_cap * 2 : 1024;
         uint64_t *t = calloc(cap, sizeof *t);
+        if (!t) return false;
         for (size_t i = 0; i < code_cap; i++)
             if (code_set[i]) {
                 size_t j = code_set[i] & (cap - 1);
@@ -502,6 +530,33 @@ static bool code_add(uint64_t h) {  // false: already there (code_lock held)
     return true;
 }
 
+static bool code_has(uint64_t h) {  // (code_lock held)
+    if (!h) h = 1;
+    if (!code_cap) return false;
+    for (size_t j = h & (code_cap - 1); code_set[j]; j = (j + 1) & (code_cap - 1))
+        if (code_set[j] == h) return true;
+    return false;
+}
+
+static void code_remove(uint64_t h) {  // (code_lock held)
+    if (!h) h = 1;
+    if (!code_cap) return;
+    size_t j = h & (code_cap - 1);
+    while (code_set[j] && code_set[j] != h) j = (j + 1) & (code_cap - 1);
+    if (!code_set[j]) return;
+    code_set[j] = 0;
+    code_n--;
+    for (size_t next = (j + 1) & (code_cap - 1); code_set[next]; next = (next + 1) & (code_cap - 1)) {
+        uint64_t move = code_set[next];
+        code_set[next] = 0;
+        code_n--;
+        size_t slot = move & (code_cap - 1);
+        while (code_set[slot]) slot = (slot + 1) & (code_cap - 1);
+        code_set[slot] = move;
+        code_n++;
+    }
+}
+
 static void code_load_dir(void) {  // (code_lock held) the files already there, once
     static bool done;
     if (done) return;
@@ -516,24 +571,32 @@ static void code_load_dir(void) {  // (code_lock held) the files already there, 
 }
 
 void shader_code_keep(const struct NvnShaderStage *s) {
-    if (!code_on() || !s->code_addr || !s->const_offset) return;
+    if (!code_on() || !s || !s->code_addr || !s->const_offset) return;
     uint64_t h = shader_stage_hash(s);
     if (!h) return;
     pthread_mutex_lock(&code_lock);
     code_load_dir();
-    bool fresh = code_add(h);
+    bool exists = code_has(h);
     pthread_mutex_unlock(&code_lock);
-    if (!fresh) return;
+    if (exists) return;
     uint32_t len = s->const_offset + s->const_size, hdr[2] = {s->const_offset, s->const_size};
     uint8_t *buf = malloc(8 + (size_t)len);
     if (!buf) return;
+    pthread_mutex_lock(&code_lock);
+    bool fresh = code_add(h);
+    pthread_mutex_unlock(&code_lock);
+    if (!fresh) { free(buf); return; }
     memcpy(buf, hdr, 8);
     memcpy(buf + 8, (const void *)(uintptr_t)s->code_addr, len);
     mkdir("cache", 0755);
     mkdir(CODE_DIR, 0755);
     char path[96];
     snprintf(path, sizeof path, CODE_DIR "/%016llx.bin", (unsigned long long)h);
-    shader_cache_write(path, buf, 8 + (size_t)len);
+    if (!shader_cache_write(path, buf, 8 + (size_t)len)) {
+        pthread_mutex_lock(&code_lock);
+        code_remove(h);
+        pthread_mutex_unlock(&code_lock);
+    }
     free(buf);
 }
 
@@ -626,11 +689,13 @@ char *shader_prep_list_text(void) {
     if (!path || !*path) return strdup(shader_prep_shipped_list());
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *list = calloc(1, (size_t)(n > 0 ? n : 0) + 1);
-    if (list && n > 0 && fread(list, 1, (size_t)n, f) != (size_t)n) list[0] = 0;
+    if (n < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    size_t len = (size_t)n;
+    if (len == SIZE_MAX) { fclose(f); return NULL; }
+    char *list = calloc(1, len + 1);
+    if (list && len && (fread(list, 1, len, f) != len || ferror(f))) { free(list); list = NULL; }
     fclose(f);
     return list;
 }
@@ -690,19 +755,21 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         if (seen && seen_game != game) {
             size_t n = 0;
             keep = calloc(1, strlen(seen) + 1);
-            for (char *line = seen, *next; *line; line = next) {
-                next = strchr(line, '\n');
-                size_t l = next ? (size_t)(next - line) : strlen(line);
-                next = next ? next + 1 : line + l;
-                char one[2048];
-                ShaderRec r;
-                if (l >= sizeof one) continue;
-                memcpy(one, line, l), one[l] = 0;
-                if (!shader_rec_parse(one, &r) || !idx_find(r.vs) || (r.kind == 'G' && !idx_find(r.fs))) continue;
-                memcpy(keep + n, line, l), n += l, keep[n++] = '\n';
+            if (keep) {
+                for (char *line = seen, *next; *line; line = next) {
+                    next = strchr(line, '\n');
+                    size_t l = next ? (size_t)(next - line) : strlen(line);
+                    next = next ? next + 1 : line + l;
+                    char one[2048];
+                    ShaderRec r;
+                    if (l >= sizeof one) continue;
+                    memcpy(one, line, l), one[l] = 0;
+                    if (!shader_rec_parse(one, &r) || !idx_find(r.vs) || (r.kind == 'G' && !idx_find(r.fs))) continue;
+                    memcpy(keep + n, line, l), n += l, keep[n++] = '\n';
+                }
+                free(seen);
+                seen = strdup(keep);
             }
-            free(seen);
-            seen = strdup(keep);
         }
         shader_seen_prep_done(game, keep);
         free(keep);
