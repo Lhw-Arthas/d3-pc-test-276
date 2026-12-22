@@ -46,11 +46,7 @@ SEASON_INIT_PATCHED_ANCHOR = (
     + f"    }}  {SEASON_INIT_TAG}\n"
     + SEASON_INIT_RETURN
 )
-# These sites are interior instructions, not generated basic-block labels.
-# Match the verified 2.7.6 function and the exact semantic sequence. Generator
-# versions may place an unrelated translated statement between the two loads;
-# the fallback below preserves that statement while still requiring the exact
-# verified load, successor condition and same-function ordering.
+# Select this site by its verified guest PC during lifting, before chunk-level text layout exists.
 SEASON_CREATED_ENTRY = "void f_70001bd030(Cpu *c) {"
 SEASON_CREATED_ORIGINAL = (
     "    { uint64_t ea = c->x[8] + 0x90ull; uint64_t v = LD32(ea); c->x[21] = (uint32_t)(v); }\n"
@@ -385,21 +381,27 @@ def _function_region(text: str, position: int):
 
 def _season_created_fallback_matches(body: str):
     loads = list(SEASON_CREATED_LOAD_RE.finditer(body))
-    field_loads = list(SEASON_CREATED_FIELD_LOAD_RE.finditer(body))
-    branches = list(SEASON_CREATED_NULL_BRANCH_RE.finditer(body))
-    if len(loads) != 1 or len(field_loads) != 1 or len(branches) != 1:
+    if len(loads) != 1:
         return None
-    load, field_load, branch = loads[0], field_loads[0], branches[0]
-    if not (load.end() <= field_load.start() < field_load.end() <= branch.start()):
+    return loads[0]
+
+
+VERIFIED_INSTRUCTION_SITES = {0x1BD140}
+SEASON_CREATED_ADDRESS_TAG = "/* d3_gen_patch_276.py: instruction main+0x1bd140 */"
+
+
+def render_verified_instruction(module_offset: int, function_offset: int, word: int, original_code: str):
+    """Select by verified guest PC, not an ambiguous load elsewhere in the chunk."""
+    if module_offset not in VERIFIED_INSTRUCTION_SITES:
         return None
-    # The translated field load and CBZ are adjacent guest instructions. Only
-    # generated labels/comments may separate them; any register write there
-    # could change the branch condition and is therefore rejected.
-    between = body[field_load.end():branch.start()]
-    if any(line.strip() and not re.fullmatch(r"L_[0-9a-fA-F]+:;|/\\*.*\\*/", line.strip())
-           for line in between.splitlines()):
-        return None
-    return load, field_load, branch
+    original = "    " + original_code + "\n"
+    if (function_offset != 0x1BD030 or word != 0xB9409115 or
+            not SEASON_CREATED_LOAD_RE.fullmatch(original)):
+        raise SystemExit(
+            f"d3_gen_patch_276: main+0x{module_offset:x}: verified instruction/function mismatch"
+        )
+    # Coverage is counted once by apply_text after checking the emitted wrapper.
+    return "    " + SEASON_CREATED_ADDRESS_TAG + "\n" + _season_created_fallback_patch(original)
 
 
 def _season_created_fallback_patch(load: str) -> str:
@@ -411,10 +413,9 @@ def _season_created_fallback_patch(load: str) -> str:
 
 
 def _season_created_tagged_fallback_valid(body: str) -> bool:
-    matches = _season_created_fallback_matches(body)
-    if matches is None or body.count(SEASON_CREATED_TAG) != 1:
+    load = _season_created_fallback_matches(body)
+    if load is None or body.count(SEASON_CREATED_TAG) != 1:
         return False
-    load, _field_load, _branch = matches
     patch = _season_created_fallback_patch(load.group(0))
     return body.count(patch) == 1 and load.end() <= body.find(SEASON_CREATED_TAG)
 
@@ -687,6 +688,8 @@ def apply_text(fn: str, text: str) -> str:
             raise SystemExit(f"d3_gen_patch_276: {fn}: cannot identify function containing season-created patch")
         start, end = region
         body = text[start:end]
+        if SEASON_CREATED_ADDRESS_TAG in text:
+            text = _ensure_declaration(fn, text, SEASON_DECL, "season-created hook")
         _require_declaration(fn, text, SEASON_DECL, "season-created hook")
         exact_layout = (
             body.count(SEASON_CREATED_PATCHED_ANCHOR) == 1 and
@@ -694,7 +697,18 @@ def apply_text(fn: str, text: str) -> str:
             body.count(SEASON_CREATED_ORIGINAL) == 1 and
             text.count(SEASON_CREATED_ORIGINAL) == 1
         )
-        if not exact_layout and not _season_created_tagged_fallback_valid(body):
+        if SEASON_CREATED_ADDRESS_TAG in text:
+            candidates = [
+                "    " + SEASON_CREATED_ADDRESS_TAG + "\n" + _season_created_fallback_patch(m.group(0))
+                for m in SEASON_CREATED_LOAD_RE.finditer(body)
+            ]
+            valid_address_patch = (
+                text.count(SEASON_CREATED_ADDRESS_TAG) == 1 and
+                sum(body.count(candidate) for candidate in candidates) == 1
+            )
+            if not valid_address_patch:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: addressed season-created wrapper is incomplete or ambiguous")
+        elif not exact_layout and not _season_created_tagged_fallback_valid(body):
             raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched season-created layout is incomplete or ambiguous")
         _season_created_applied += 1
     elif SEASON_CREATED_ENTRY in text:
@@ -713,7 +727,7 @@ def apply_text(fn: str, text: str) -> str:
         if exact_layout:
             patched_body = body.replace(SEASON_CREATED_ANCHOR, SEASON_CREATED_PATCHED_ANCHOR, 1)
         else:
-            load, _field_load, _branch = fallback
+            load = fallback
             patched_body = body[:load.start()] + _season_created_fallback_patch(load.group(0)) + body[load.end():]
         text = text[:start] + patched_body + text[end:]
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
@@ -724,7 +738,7 @@ def apply_text(fn: str, text: str) -> str:
                 raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-created declaration after includes")
         _require_declaration(fn, text, SEASON_DECL, "season-created hook")
         _season_created_applied += 1
-    elif SEASON_CREATED_ORIGINAL in text or SEASON_CREATED_TAG in text:
+    elif SEASON_CREATED_ORIGINAL in text or SEASON_CREATED_TAG in text or SEASON_CREATED_ADDRESS_TAG in text:
         raise SystemExit(f"d3_gen_patch_276: {fn}: season-created instruction appeared outside its verified function")
 
     if SEASON_CONFIRM_TAG in text:

@@ -977,6 +977,11 @@ def check_sources(workspace: Path) -> list[str]:
            "void f_70001bf5f0(Cpu *c)" in patch_276_py and
            "SEASON_INIT_TAG = \"/* d3_gen_patch_276.py: season initialized */\"" in patch_276_py and
            "SEASON_CREATED_ENTRY = \"void f_70001bd030(Cpu *c) {\"" in patch_276_py and
+           "VERIFIED_INSTRUCTION_SITES = {0x1BD140}" in patch_276_py and
+           "def render_verified_instruction(module_offset: int, function_offset: int, word: int, original_code: str):" in patch_276_py and
+           "if (D3_PATCH and hasattr(D3_PATCH, 'render_verified_instruction')" in gen_py and
+           "a - self.base, entry - self.base, original_word" in gen_py and
+           "direct_patch.rstrip('\\n')" in gen_py and
            "SEASON_CREATED_ANCHOR = SEASON_CREATED_ORIGINAL + SEASON_CREATED_SUFFIX" in patch_276_py and
            "SEASON_CREATED_PATCHED_ANCHOR = (" in patch_276_py and
            "SEASON_CREATED_LABEL" not in patch_276_py and

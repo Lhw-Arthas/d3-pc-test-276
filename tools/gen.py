@@ -622,6 +622,17 @@ class Module:
             if a in labels:
                 flush()
                 out.append(f'L_{a:x}:;')
+            if (D3_PATCH and hasattr(D3_PATCH, 'render_verified_instruction') and
+                    a - self.base in getattr(D3_PATCH, 'VERIFIED_INSTRUCTION_SITES', ())):
+                original_word = struct.unpack_from('<I', self.nso.image, a - self.base)[0]
+                direct_patch = D3_PATCH.render_verified_instruction(
+                    a - self.base, entry - self.base, original_word, ins.code if ins.kind == 'op' else ''
+                )
+                if direct_patch is not None:
+                    flush()
+                    out.append(direct_patch.rstrip('\n'))
+                    last = 'op'
+                    continue
             if a - self.base in RANDO_CODE:  # version-specific instruction variant: the active setting picks the instruction
                 if D3_PATCH and hasattr(D3_PATCH, 'note_variant_applied'):
                     D3_PATCH.note_variant_applied(a - self.base)

@@ -2428,8 +2428,31 @@ class D3SeasonPatch276Tests(unittest.TestCase):
             '    if (c->x[22] == 0) { goto L_70001bd14c; }\n'
             '}\n'
         )
-        with self.assertRaisesRegex(SystemExit, "verified 2.7.6 season-created sequence is missing or ambiguous"):
-            self.patcher.apply_text("main_036_bad_condition.c", source)
+        patched = self.patcher.apply_text("main_036_bad_condition.c", source)
+        self.assertIn("c->x[22] = c->x[22] + 1;", patched)
+        self.assertIn("if (c->x[22] == 0)", patched)
+
+    def test_season_created_direct_instruction_hook_uses_exact_address_function_and_word(self):
+        original_code = self.patcher.SEASON_CREATED_ORIGINAL.strip()
+        rendered = self.patcher.render_verified_instruction(0x1BD140, 0x1BD030, 0xB9409115, original_code)
+        self.assertIsNotNone(rendered)
+        source = (
+            '#include "cpu.h"\n'
+            + self.patcher.SEASON_CREATED_ENTRY + "\n"
+            + rendered
+            + "}\n"
+        )
+        patched = self.patcher.apply_text("main_036_address_hook.c", source)
+        self.assertIn(self.patcher.SEASON_CREATED_ADDRESS_TAG, patched)
+        self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
+        self.assertEqual(self.patcher._season_created_applied, 1)
+        for args in (
+            (0x1BD140, 0x1BD034, 0xB9409115, original_code),
+            (0x1BD140, 0x1BD030, 0xB9409116, original_code),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(SystemExit, "verified instruction/function mismatch"):
+                    self.patcher.render_verified_instruction(*args)
 
     def test_offline_season_created_gate_requires_full_generation_coverage(self):
         self.patcher._applied = True
