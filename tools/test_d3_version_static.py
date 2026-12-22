@@ -3520,10 +3520,10 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "already-patched inflate-check retains its original anchor"):
             self.patcher.apply_text("main_inflate_anchor_bad.c", mutated)
 
-    def test_inflate_check_fresh_and_replay_are_bound_to_verified_function_entry(self):
+    def test_inflate_check_replay_rejects_insertion_moved_to_another_function(self):
         source = (
             '#include "cpu.h"\n'
-            + self.patcher.INFLATE_CHECK_ENTRY + "\n"
+            + "void f_7000012d00(Cpu *c) {\n"
             + self.patcher.INFLATE_CHECK_ANCHOR + "}\n"
         )
         patched = self.patcher.apply_text("main_inflate_entry.c", source)
@@ -3532,14 +3532,51 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "already-patched inflate-check escaped its verified function entry"):
             self.patcher.apply_text("main_inflate_entry_moved.c", moved)
 
-        fresh_cross_function = (
+    def test_inflate_check_replay_rejects_insertion_outside_generated_function(self):
+        source = (
+            '#include "cpu.h"\nvoid f_7000000000(Cpu *c) {\n'
+            + self.patcher.INFLATE_CHECK_ANCHOR + "}\n"
+        )
+        patched = self.patcher.apply_text("main_inflate_replay.c", source)
+        outside = patched.replace(self.patcher.INFLATE_CHECK_INSERT, "", 1)
+        outside += self.patcher.INFLATE_CHECK_INSERT
+        with self.assertRaisesRegex(SystemExit, "already-patched inflate check escaped its verified function"):
+            self.patcher.apply_text("main_inflate_replay_outside.c", outside)
+
+    def test_inflate_check_uses_unique_verified_tail_when_generated_entry_name_varies(self):
+        source = (
             '#include "cpu.h"\n'
-            + self.patcher.INFLATE_CHECK_ENTRY + "\n}\n"
             + "void f_7000000000(Cpu *c) {\n"
             + self.patcher.INFLATE_CHECK_ANCHOR + "}\n"
         )
-        with self.assertRaisesRegex(SystemExit, "inflate-check anchor escaped its verified function entry"):
-            self.patcher.apply_text("main_inflate_anchor_elsewhere.c", fresh_cross_function)
+        patched = self.patcher.apply_text("main_inflate_entry_variant.c", source)
+        self.assertIn(self.patcher.INFLATE_CHECK_INSERT, patched)
+        self.assertEqual(patched.count(self.patcher.INFLATE_CHECK_TAG), 1)
+        self.patcher._inflate_applied = True
+        self.patcher._inflate_check_applied = True
+        self.patcher._tick_applied = True
+        self.patcher._ui_sound_applied = True
+        self.patcher._ui_play_applied = True
+        self.patcher._season_entries_applied = {1, 2}
+        self.patcher._season_init_applied = True
+        self.patcher._season_created_applied = True
+        self.patcher._season_confirm_applied = True
+        self.patcher._season_drop2_applied = True
+        self.patcher._game_common_gate_applied = True
+        self.patcher._season_service_applied = {1, 2}
+        self.patcher._instant_enchant_applied = True
+        self.patcher._instant_craft_applied = True
+        self.patcher._applied = True
+        self.patcher._menu_applied = True
+        self.patcher._menu_label_applied = True
+        self.patcher._menu_button_applied = True
+        self.patcher._options_tabs_applied = {1, 2}
+        self.patcher._online_status_applied = set(range(1, 7))
+        self.patcher._map_hints_applied = 4
+        self.patcher.check_applied()
+
+        with self.assertRaisesRegex(SystemExit, "inflate-check anchor is outside a generated function"):
+            self.patcher.apply_text("main_inflate_naked.c", '#include "cpu.h"\n' + self.patcher.INFLATE_CHECK_ANCHOR)
 
     def test_ui_sound_observation_hooks_capture_id_and_origin(self):
         sound_source = '#include "cpu.h"\n' + self.patcher.UI_SOUND_ENTRY + '    return;\n}\n'

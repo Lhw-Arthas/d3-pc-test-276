@@ -1072,24 +1072,29 @@ def apply_text(fn: str, text: str) -> str:
     if INFLATE_CHECK_TAG in text:
         if text.count(INFLATE_CHECK_ANCHOR) != 0:
             raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched inflate-check retains its original anchor")
-        if text.count(INFLATE_CHECK_ENTRY) != 1:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched inflate-check function entry is missing or ambiguous")
-        region = _function_region(text, text.find(INFLATE_CHECK_ENTRY))
-        patch_region = _function_region(text, text.find(INFLATE_CHECK_INSERT))
-        if region is None or patch_region != region:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched inflate-check escaped its verified function entry")
-        _validate_tagged_patch(fn, text, INFLATE_CHECK_FUNCTION_ANCHOR, INFLATE_CHECK_INSERT, INFLATE_CHECK_TAG, "inflate check")
+        if INFLATE_CHECK_ENTRY in text:
+            if text.count(INFLATE_CHECK_ENTRY) != 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched inflate-check function entry is ambiguous")
+            entry_region = _function_region(text, text.find(INFLATE_CHECK_ENTRY))
+            patch_region = _function_region(text, text.find(INFLATE_CHECK_INSERT))
+            if entry_region is None or patch_region != entry_region:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: already-patched inflate-check escaped its verified function entry")
+        else:
+            _validate_tagged_patch(fn, text, INFLATE_CHECK_FUNCTION_ANCHOR, INFLATE_CHECK_INSERT, INFLATE_CHECK_TAG, "inflate check")
         _require_declaration(fn, text, INFLATE_DECL, "inflate check")
         _inflate_check_applied += 1
     elif INFLATE_CHECK_ANCHOR in text:
         if text.count(INFLATE_CHECK_ANCHOR) != 1:
             raise SystemExit(f"d3_gen_patch_276: {fn}: inflate-check anchor is ambiguous")
-        if text.count(INFLATE_CHECK_ENTRY) != 1:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: inflate-check function entry is missing or ambiguous")
-        entry_region = _function_region(text, text.find(INFLATE_CHECK_ENTRY))
         anchor_region = _function_region(text, text.find(INFLATE_CHECK_ANCHOR))
-        if entry_region is None or anchor_region != entry_region:
-            raise SystemExit(f"d3_gen_patch_276: {fn}: inflate-check anchor escaped its verified function entry")
+        if anchor_region is None:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: inflate-check anchor is outside a generated function")
+        if INFLATE_CHECK_ENTRY in text:
+            if text.count(INFLATE_CHECK_ENTRY) != 1:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: inflate-check function entry is ambiguous")
+            entry_region = _function_region(text, text.find(INFLATE_CHECK_ENTRY))
+            if entry_region is None or anchor_region != entry_region:
+                raise SystemExit(f"d3_gen_patch_276: {fn}: inflate-check anchor escaped its verified function entry")
         text = text.replace(INFLATE_CHECK_ANCHOR, INFLATE_CHECK_INSERT, 1)
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
         if INFLATE_DECL not in text:

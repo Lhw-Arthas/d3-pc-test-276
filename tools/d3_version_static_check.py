@@ -691,8 +691,9 @@ def check_sources(workspace: Path) -> list[str]:
            'already-patched pause-menu site {hook_id} retains its original call anchor' in patch_276_py and
            'already-patched season-confirmation retains its original condition anchor' in patch_276_py and
            'INFLATE_CHECK_ENTRY = "void f_7000012d00(Cpu *c) {"' in patch_276_py and
+           'if INFLATE_CHECK_ENTRY in text:' in patch_276_py and
            'already-patched inflate-check escaped its verified function entry' in patch_276_py and
-           'inflate-check anchor escaped its verified function entry' in patch_276_py and
+           '_validate_tagged_patch(fn, text, INFLATE_CHECK_FUNCTION_ANCHOR, INFLATE_CHECK_INSERT, INFLATE_CHECK_TAG, "inflate check")' in patch_276_py and
            'already-patched inflate-check retains its original anchor' in patch_276_py and
            'MAP_HINT_EXPECTED_LRS_276 = (MAP_HINT_OTHER_LRS_276[0], *MAP_HINT_TARGET_LRS_276, MAP_HINT_OTHER_LRS_276[1])' in patch_276_py and
            'tuple(call_lrs) != MAP_HINT_EXPECTED_LRS_276' in patch_276_py and

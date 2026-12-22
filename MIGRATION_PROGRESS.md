@@ -3,7 +3,7 @@
 ## Current snapshot (2026-12-22)
 - 2.7.6 direct startup is allowed for migration diagnostics and logs an explicit warning that runtime/HLE mappings are incomplete; this is not full support or runtime validation.
 - Phase B (complete runtime/setup/HLE routing) and Phase C (full version-specific generator behavior) remain incomplete. The dated bullets below are chronological; later entries supersede earlier status statements.
-- Latest static verification: **231/231** standard-library tests, `tools/d3_version_static_check.py`, and Python syntax checks pass. No local C/C++ build, game-code generation, or game run was performed.
+- Latest static verification: **233/233** standard-library tests, `tools/d3_version_static_check.py`, and Python syntax checks pass. No local C/C++ build, game-code generation, or game run was performed.
 
 ## Autonomous 2.7.6 migration (started 2026-12-18)
 - [x] Re-read instructions, progress, research notes, mapping report, Makefile and all CI workflows before source edits.
@@ -102,7 +102,10 @@
 
 - Fixed shader-seen retry wakeups: the writer now waits only when both the new-record queue and retry queue are empty. Retry publication and detachment use `q_lock`, and retry I/O occurs after releasing that lock while retaining `f_lock` serialization. Failed writes can therefore retry without waiting for a new shader record; the existing one-second delay prevents a tight failure loop. Added a lock-order regression and updated checker contracts. Verification: **231/231** static tests, version checker, Python syntax and whitespace checks pass. No local C/C++ build, game-code generation or game run.
 
+- User log `E:\\d3ns276\\d3-2.7.6-program\\data\\extracted\\.gamebuild\\gen_main.log` stopped on `main_002.c: inflate-check function entry is missing or ambiguous`. The exact `f_7000012d00` wrapper requirement was too strict for this generated chunk even though the full inflate-check tail anchor was present. The 2.7.6 patcher now requires a unique exact tail anchor inside one generated function and checks same-function relation to the named entry when that exact wrapper is actually emitted; replay keeps the same conditional protection. Restored cross-function replay mutation coverage (when entry exists), plus fallback-wrapper, naked-anchor and duplicate-anchor cases. Static validation: **233/233** tests, version checker, Python syntax and `git diff --check` pass. User-side full generator has not been rerun, so the reported log failure is addressed in source but not yet confirmed by a fresh build. No local C/C++ compilation, code generation or game run.
+
 ## Earlier foundation / inventory
+
 - [x] Read project instructions and CI workflows; confirmed root build entry is `Makefile` (no root `CMakeLists.txt`). Code generation is `make gen` → `tools/gen.py` over player-provided `extracted/exefs/main` and `sdk`.
 - [x] Confirmed `runtime/game_addresses/versions.h` and `tools/game_addresses.py` currently describe legacy Zelda `v1_0_0` / `v1_0_1` address tables, not Diablo III release versions.
 - [x] Confirmed D3 2.7.7 is separately registered as `d3_2_7_7` in `runtime/game_addresses.c`; `runtime/d3_setup.c` has a separate main NSO build-ID check. D3 hooks/addresses are distributed across hand-written D3 runtime and `tools/d3_gen_patch.py`.
