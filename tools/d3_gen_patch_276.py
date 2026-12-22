@@ -53,7 +53,7 @@ SEASON_INIT_PATCHED_ANCHOR = (
 # verified load, successor condition and same-function ordering.
 SEASON_CREATED_ENTRY = "void f_70001bd030(Cpu *c) {"
 SEASON_CREATED_ORIGINAL = (
-    "    { uint64_t ea = c->x[8] + 0x90ull; uint64_t v = LD32(ea); c->x[21] = (uint64_t)(v); }\n"
+    "    { uint64_t ea = c->x[8] + 0x90ull; uint64_t v = LD32(ea); c->x[21] = (uint32_t)(v); }\n"
 )
 SEASON_CREATED_SUFFIX = (
     "    { uint64_t ea = c->x[0] + 0x18ull; uint64_t v = LD64(ea); c->x[22] = (uint64_t)(v); }\n"
@@ -63,7 +63,7 @@ SEASON_CREATED_LOAD_RE = re.compile(
     r"^(?:"
     r"[ \t]*\{[ \t]*uint64_t[ \t]+ea[ \t]*=[ \t]*c->x\[8\][ \t]*\+[ \t]*0x90ull;"
     r"[ \t]*uint64_t[ \t]+v[ \t]*=[ \t]*LD32\(ea\);"
-    r"[ \t]*c->x\[21\][ \t]*=[ \t]*\(uint64_t\)[ \t]*\(v\)[ \t]*;[ \t]*\}"
+    r"[ \t]*c->x\[21\][ \t]*=[ \t]*\(uint(?:32|64)_t\)[ \t]*\(v\)[ \t]*;[ \t]*\}"
     r"|[ \t]*c->x\[21\][ \t]*=[ \t]*LD32\(c->x\[8\][ \t]*\+[ \t]*0x90ull\)[ \t]*;"
     r")\r?\n",
     re.MULTILINE,

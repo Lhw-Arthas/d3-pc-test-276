@@ -2386,6 +2386,19 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
         self.assertEqual(self.patcher.apply_text("main_036_intervening.c", patched), patched)
 
+    def test_offline_season_created_gate_accepts_legacy_generated_w64_cast(self):
+        legacy_load = self.patcher.SEASON_CREATED_ORIGINAL.replace("(uint32_t)(v)", "(uint64_t)(v)")
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            + legacy_load
+            + self.patcher.SEASON_CREATED_SUFFIX
+            + '}\n'
+        )
+        patched = self.patcher.apply_text("main_036_legacy.c", source)
+        self.assertIn(legacy_load, patched)
+        self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
+
     def test_offline_season_created_gate_accepts_generated_block_labels(self):
         source = (
             '#include "cpu.h"\n'
