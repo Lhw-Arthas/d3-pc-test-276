@@ -68,13 +68,16 @@ SEASON_CREATED_LOAD_RE = re.compile(
     r")\r?\n",
     re.MULTILINE,
 )
-SEASON_CREATED_SUFFIX_RE = re.compile(
+SEASON_CREATED_FIELD_LOAD_RE = re.compile(
     r"^(?:"
     r"[ \t]*\{[ \t]*uint64_t[ \t]+ea[ \t]*=[ \t]*c->x\[0\][ \t]*\+[ \t]*0x18ull;"
     r"[ \t]*uint64_t[ \t]+v[ \t]*=[ \t]*LD64\(ea\);"
     r"[ \t]*c->x\[22\][ \t]*=[ \t]*\(uint64_t\)[ \t]*\(v\)[ \t]*;[ \t]*\}"
     r"|[ \t]*c->x\[22\][ \t]*=[ \t]*LD64\(c->x\[0\][ \t]*\+[ \t]*0x18ull\)[ \t]*;"
-    r")\r?\n"
+    r")\r?\n",
+    re.MULTILINE,
+)
+SEASON_CREATED_NULL_BRANCH_RE = re.compile(
     r"^[ \t]*if[ \t]*\([ \t]*c->x\[22\][ \t]*==[ \t]*0[ \t]*\)[ \t]*\{[ \t]*goto[ \t]+L_70001bd14c;[ \t]*\}\r?\n",
     re.MULTILINE,
 )
@@ -382,10 +385,21 @@ def _function_region(text: str, position: int):
 
 def _season_created_fallback_matches(body: str):
     loads = list(SEASON_CREATED_LOAD_RE.finditer(body))
-    suffixes = list(SEASON_CREATED_SUFFIX_RE.finditer(body))
-    if len(loads) != 1 or len(suffixes) != 1 or loads[0].start() >= suffixes[0].start():
+    field_loads = list(SEASON_CREATED_FIELD_LOAD_RE.finditer(body))
+    branches = list(SEASON_CREATED_NULL_BRANCH_RE.finditer(body))
+    if len(loads) != 1 or len(field_loads) != 1 or len(branches) != 1:
         return None
-    return loads[0], suffixes[0]
+    load, field_load, branch = loads[0], field_loads[0], branches[0]
+    if not (load.end() <= field_load.start() < field_load.end() <= branch.start()):
+        return None
+    # The translated field load and CBZ are adjacent guest instructions. Only
+    # generated labels/comments may separate them; any register write there
+    # could change the branch condition and is therefore rejected.
+    between = body[field_load.end():branch.start()]
+    if any(line.strip() and not re.fullmatch(r"L_[0-9a-fA-F]+:;|/\\*.*\\*/", line.strip())
+           for line in between.splitlines()):
+        return None
+    return load, field_load, branch
 
 
 def _season_created_fallback_patch(load: str) -> str:
@@ -400,9 +414,9 @@ def _season_created_tagged_fallback_valid(body: str) -> bool:
     matches = _season_created_fallback_matches(body)
     if matches is None or body.count(SEASON_CREATED_TAG) != 1:
         return False
-    load, suffix = matches
+    load, _field_load, _branch = matches
     patch = _season_created_fallback_patch(load.group(0))
-    return body.count(patch) == 1 and load.end() <= body.find(SEASON_CREATED_TAG) < suffix.start()
+    return body.count(patch) == 1 and load.end() <= body.find(SEASON_CREATED_TAG)
 
 
 def _validate_target(fn: str, text: str, position: int) -> None:
@@ -699,7 +713,7 @@ def apply_text(fn: str, text: str) -> str:
         if exact_layout:
             patched_body = body.replace(SEASON_CREATED_ANCHOR, SEASON_CREATED_PATCHED_ANCHOR, 1)
         else:
-            load, _suffix = fallback
+            load, _field_load, _branch = fallback
             patched_body = body[:load.start()] + _season_created_fallback_patch(load.group(0)) + body[load.end():]
         text = text[:start] + patched_body + text[end:]
         include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)

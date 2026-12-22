@@ -2386,6 +2386,38 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
         self.assertEqual(self.patcher.apply_text("main_036_intervening.c", patched), patched)
 
+    def test_offline_season_created_gate_accepts_generated_block_labels(self):
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            'L_70001bd140:;\n'
+            f'{self.patcher.SEASON_CREATED_ORIGINAL}'
+            'L_70001bd144:;\n'
+            '    { uint64_t ea = c->x[0] + 0x18ull; uint64_t v = LD64(ea); c->x[22] = (uint64_t)(v); }\n'
+            'L_70001bd148:;\n'
+            '    if (c->x[22] == 0) { goto L_70001bd14c; }\n'
+            'L_70001bd14c:;\n'
+            '}\n'
+        )
+        patched = self.patcher.apply_text("main_036_labels.c", source)
+        self.assertIn("L_70001bd140:;", patched)
+        self.assertIn("L_70001bd148:;", patched)
+        self.assertIn(self.patcher.SEASON_CREATED_TAG, patched)
+        self.assertEqual(self.patcher.apply_text("main_036_labels.c", patched), patched)
+
+    def test_offline_season_created_gate_rejects_modified_branch_register(self):
+        source = (
+            '#include "cpu.h"\n'
+            f'{self.patcher.SEASON_CREATED_ENTRY}\n'
+            f'{self.patcher.SEASON_CREATED_ORIGINAL}'
+            '    { uint64_t ea = c->x[0] + 0x18ull; uint64_t v = LD64(ea); c->x[22] = (uint64_t)(v); }\n'
+            '    c->x[22] = c->x[22] + 1;\n'
+            '    if (c->x[22] == 0) { goto L_70001bd14c; }\n'
+            '}\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "verified 2.7.6 season-created sequence is missing or ambiguous"):
+            self.patcher.apply_text("main_036_bad_condition.c", source)
+
     def test_offline_season_created_gate_requires_full_generation_coverage(self):
         self.patcher._applied = True
         self.patcher._season_entries_applied = {1, 2}
