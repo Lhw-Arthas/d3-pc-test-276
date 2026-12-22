@@ -427,9 +427,31 @@ def _check_tagged_insertion_has_no_orphan(fn: str, text: str, insertion: str, la
 
 
 def _require_declaration(fn: str, text: str, declaration: str, label: str) -> None:
-    statements = re.findall(r"[^;]+;", declaration)
-    if text.count(declaration) != 1 or any(text.count(statement) != 1 for statement in statements):
+    if declaration == SEASON_DECL:
+        statements = [line[:line.index(";") + 1] for line in declaration.splitlines() if ";" in line]
+        valid = all(text.count(statement) == 1 for statement in statements)
+    else:
+        statements = re.findall(r"[^;]+;", declaration)
+        valid = text.count(declaration) == 1 and all(text.count(statement) == 1 for statement in statements)
+    if not valid:
         raise SystemExit(f"d3_gen_patch_276: {fn}: {label} declaration is missing or duplicated")
+
+
+def _ensure_declaration(fn: str, text: str, declaration: str, label: str) -> str:
+    missing = []
+    for statement in declaration.splitlines(keepends=True):
+        prototype = statement[:statement.index(";") + 1]
+        count = text.count(prototype)
+        if count > 1:
+            raise SystemExit(f"d3_gen_patch_276: {fn}: {label} declaration is missing or duplicated")
+        if count == 0:
+            missing.append(statement)
+    if not missing:
+        return text
+    include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
+    if not include:
+        raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place {label} declaration after includes")
+    return text[:include.end()] + "".join(missing) + text[include.end():]
 
 
 def _increment_coverage(counts: dict, site: int) -> None:
@@ -549,12 +571,7 @@ def apply_text(fn: str, text: str) -> str:
             raise SystemExit(f"d3_gen_patch_276: {fn}: season entry {hook_id} is ambiguous")
         _reject_orphan_insertion(fn, text, insertion, f"season entry {hook_id}")
         text = text.replace(entry, entry + insertion, 1)
-        include = re.search(r'^#include "(?:simd|cpu)\.h"\n(?:#include "simd\.h"\n)?', text, re.MULTILINE)
-        if SEASON_DECL not in text:
-            if include:
-                text = text[:include.end()] + SEASON_DECL + text[include.end():]
-            else:
-                raise SystemExit(f"d3_gen_patch_276: {fn}: cannot place season-entry declaration after includes")
+        text = _ensure_declaration(fn, text, SEASON_DECL, f"season entry {hook_id}")
         _require_declaration(fn, text, SEASON_DECL, f"season entry {hook_id}")
         _season_entries_applied.add(hook_id)
         _increment_coverage(_season_entries_counts, hook_id)

@@ -1957,12 +1957,15 @@ class D3SeasonPatch276Tests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "declaration is missing or duplicated"):
             self.patcher.apply_text("main_duplicate_prototype.c", source)
 
-    def test_declaration_checker_rejects_split_season_declaration_duplicates(self):
+    def test_declaration_checker_accepts_split_season_declarations_without_duplicates(self):
         entry = self.patcher.SEASON_ENTRY_PATCHES[0][1]
         partial = self.patcher.SEASON_DECL.splitlines(keepends=True)[0]
+        partial = partial[:partial.index(";") + 1] + "\n"
         source = '#include "cpu.h"\n' + partial + entry + '    return;\n}\n'
-        with self.assertRaisesRegex(SystemExit, "declaration is missing or duplicated"):
-            self.patcher.apply_text("main_split_season_decl.c", source)
+        patched = self.patcher.apply_text("main_split_season_decl.c", source)
+        for statement in self.patcher.SEASON_DECL.splitlines(keepends=True):
+            prototype = statement[:statement.index(";") + 1]
+            self.assertEqual(patched.count(prototype), 1)
 
     def test_season_init_and_created_patches_require_one_declaration_on_fresh_and_replay(self):
         init_source = (

@@ -3,7 +3,8 @@
 ## Current snapshot (2026-12-22)
 - 2.7.6 direct startup is allowed for migration diagnostics and logs an explicit warning that runtime/HLE mappings are incomplete; this is not full support or runtime validation.
 - Phase B (complete runtime/setup/HLE routing) and Phase C (full version-specific generator behavior) remain incomplete. The dated bullets below are chronological; later entries supersede earlier status statements.
-- Latest static verification: **233/233** standard-library tests, `tools/d3_version_static_check.py`, and Python syntax checks pass. No local C/C++ build, game-code generation, or game run was performed.
+- Latest static verification: **233/233** standard-library tests, `tools/d3_version_static_check.py`, Python syntax checks, and `git diff --check` pass. No local C/C++ build, game-code generation, or game run was performed.
+- Latest user-side generator log stopped at `main_036.c: season entry 2 declaration is missing or duplicated`. The season-entry declaration handling now validates each exact prototype once and inserts only missing prototypes, allowing a pre-existing split prototype layout without duplication; the synthetic regression test passes. The actual generated chunk was not available locally, so the cause is not confirmed and a fresh user-side generation result is still required.
 
 ## Autonomous 2.7.6 migration (started 2026-12-18)
 - [x] Re-read instructions, progress, research notes, mapping report, Makefile and all CI workflows before source edits.
