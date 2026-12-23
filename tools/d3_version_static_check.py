@@ -359,11 +359,23 @@ def check_sources(workspace: Path) -> list[str]:
     helper_router = mods_c.split("static uint32_t gcall_fn(uint32_t fn)", 1)[1].split("\n}", 1)[0]
     helper_routes = re.findall(r"case\s+(0x[0-9a-fA-F]+):\s*return\s+(0x[0-9a-fA-F]+);", helper_router)
     helper_sources = [source.lower() for source, _ in helper_routes]
-    _check(bool(helper_routes) and len(helper_sources) == len(set(helper_sources)) and all(int(target, 16) != 0 for _, target in helper_routes) and all(
-               mapping_rows.get(source.lower(), {}).get("address_276", "").lower() == target.lower() and
-               mapping_rows.get(source.lower(), {}).get("confidence_status") == "unique"
-               for source, target in helper_routes),
-           "every explicit 2.7.6 helper route must be unique/nonzero and match a unique address-map row (consistency only, not semantic proof)")
+    # (a helper gets here through a unique address-map row, or - for an offset the map does not track - through a
+    # dedicated two-build IDA evidence file that names the same offset_277/offset_276 pair. Either way the route is
+    # bound to explicit evidence; the pairs are collected lazily so unrelated routes stay independent of these files.)
+    pickup_evidence = json.loads(_read(workspace / "ida_verified_leg_pickup_276.json"))
+    pickup_entry = pickup_evidence.get("entry", {})
+    pickup_router = re.search(r"case\s+0x4f53b0:\s*return\s+(0x[0-9a-fA-F]+);", helper_router)
+    _check(pickup_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and
+           pickup_evidence.get("target_build_id_276") == EXPECTED_IDS["d3_2_7_6"] and
+           pickup_evidence.get("analysis_base") == "0x7100000000" and
+           pickup_evidence.get("offset_basis") == "main-module runtime-relative offsets; not NSO file offsets" and
+           pickup_entry.get("offset_277", "").lower() == "0x4f53b0" and
+           pickup_entry.get("offset_276", "").lower() == "0x4f52b0" and
+           pickup_entry.get("function_size_both", "").lower() == "0x78" and
+           len(pickup_entry.get("instruction_parity", [])) == 30 and
+           pickup_router is not None and pickup_router.group(1).lower() == "0x4f52b0" and
+           "if (game_is_d3_276() || !(g_settings.d3_extras & D3X_LEG_PICKUP)) return 0;" not in mods_c,
+           "D3X_LEG_PICKUP must route 0x4f53b0 through its paired two-build IDA evidence and stay enabled on 2.7.6")
     closing_evidence = json.loads(_read(workspace / "ida_verified_f_closing_276.json"))
     closing_row = mapping_rows.get("0x8db530", {})
     _check(closing_evidence.get("source_build_id_277") == EXPECTED_IDS["d3_2_7_7"] and

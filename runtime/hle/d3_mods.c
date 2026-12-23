@@ -474,6 +474,7 @@ static uint32_t gcall_fn(uint32_t fn) {
     case 0x69f610: return 0x69f510;  // FastAttribGetValueFloat
     case 0x46fb30: return 0x46fac0;  // ACD_AttributesGetFloat
     case 0x4f48e0: return 0x4f47e0;  // ItemIsLegendary
+    case 0x4f53b0: return 0x4f52b0;  // ItemHasAttributesSlot: same 0x78-byte function (group 2 balance entry, +0x84 != -1)
     case 0x50e910: return 0x50e810;  // ItemCanBeAlwaysAncient
     case 0x504f90: return 0x504e90;  // ItemCanBeAncient
     case 0x4c8df0: return 0x4c8cf0;  // GameIsSeasonal: d3hack-named 2.7.6 bool() helper, diagnostic only.
@@ -1221,8 +1222,9 @@ int d3_mods_fn(Cpu *c, uint64_t addr) {
         // at 0x4f99dc / 0x4f99ec only reached the end of it: gear and gems left earlier, at their item type's own "auto
         // pickup" flag (main+0x4f9944), so nothing but gold and materials was picked up (GitHub #15)
         if (!cheat(D3C_AUTOPICKUP)) {
-            // The extra's helper addresses are not yet version-routed; keep it unavailable on 2.7.6.
-            if (game_is_d3_276() || !(g_settings.d3_extras & D3X_LEG_PICKUP)) return 0;
+            // The extra's three helpers are all version-routed: ItemIsLegendary (0x4f48e0), this item's
+            // attributes-slot predicate (0x4f53b0) and ACD_AttributesGetInt (0x46fb20).
+            if (!(g_settings.d3_extras & D3X_LEG_PICKUP)) return 0;
             uint64_t acd = c->x[0];
             call_orig(c, addr);
             if (c->x[0] & 1) return 1;
